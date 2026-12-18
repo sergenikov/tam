@@ -1,0 +1,14 @@
+Project: api-gateway
+Branch: feat/auth
+Session status: busy
+
+First user prompt:
+Refactor the auth middleware to use the JWKS cache
+
+Recent activity (oldest first, newest last):
+[user] Refactor the auth middleware to use the JWKS cache
+[assistant] I'll start by reading the middleware.
+[tool] Read: /src/auth/middleware.go
+[tool] Edit: /src/auth/middleware.go
+[tool] Bash: go test ./auth/...
+[assistant] Tests pass; now updating the docs.
