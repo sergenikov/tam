@@ -290,3 +290,50 @@ func TestSameSnapshotComparesClientsAndLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotOldestFirst(t *testing.T) {
+	f := newFixture(t)
+	// Status and activity don't matter: start time decides.
+	f.session(30, "newest", "/w/c", map[string]any{"startedAt": 1700000300000, "status": "waiting"})
+	f.session(31, "oldest", "/w/a", map[string]any{"startedAt": 1700000100000, "status": "idle"})
+	f.session(32, "middle", "/w/b", map[string]any{"startedAt": 1700000200000, "status": "busy"})
+	for _, pid := range []int{30, 31, 32} {
+		f.setLive(pid, true)
+	}
+	snap := f.store(nil, "", nil).Load(context.Background())
+	var ids []string
+	for _, s := range snap.Sessions {
+		ids = append(ids, s.ID)
+	}
+	if strings.Join(ids, ",") != "oldest,middle,newest" {
+		t.Fatalf("order = %v", ids)
+	}
+	zero := []Session{{Key: "z"}, {Key: "b", StartedAt: time.Unix(2, 0)}, {Key: "a", StartedAt: time.Unix(2, 0)}, {Key: "o", StartedAt: time.Unix(1, 0)}}
+	SortStarted(zero)
+	if zero[0].Key != "o" || zero[1].Key != "a" || zero[2].Key != "b" || zero[3].Key != "z" {
+		t.Fatalf("ties and zero: %v", zero)
+	}
+}
+
+// A session file that briefly fails to parse (a partial write) keeps its
+// session; a removed file or a dead process still drops it.
+func TestUnreadableSessionFileKeepsSession(t *testing.T) {
+	f := newFixture(t)
+	f.session(60, "s60", "/w/p", nil)
+	f.setLive(60, true)
+	s := f.store(nil, "", nil)
+	s.Load(context.Background())
+	p := filepath.Join(f.root, "sessions", "60.json")
+	if err := os.WriteFile(p, []byte(`{"pid": 6`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s.readSessionFile(f.root, p) || len(s.snapshot().Sessions) != 1 {
+		t.Fatal("a parse error dropped the session")
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if !s.readSessionFile(f.root, p) || len(s.snapshot().Sessions) != 0 {
+		t.Fatal("a removed file kept the session")
+	}
+}

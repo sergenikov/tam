@@ -156,9 +156,28 @@ type Snapshot struct {
 	At            time.Time
 }
 
-// SortDefault sorts waiting, then working, then idle; most recent first
+// StartedBefore orders sessions by process start time, oldest first; a zero
+// start time sorts after every non-zero one; ties by key. A start time never
+// changes, so this order only moves when a session ends.
+func StartedBefore(a, b Session) bool {
+	if a.StartedAt.IsZero() != b.StartedAt.IsZero() {
+		return b.StartedAt.IsZero()
+	}
+	if !a.StartedAt.Equal(b.StartedAt) {
+		return a.StartedAt.Before(b.StartedAt)
+	}
+	return a.Key < b.Key
+}
+
+// SortStarted is the default order: oldest session first (StartedBefore).
+// New sessions appear at the end.
+func SortStarted(ss []Session) {
+	sort.SliceStable(ss, func(i, j int) bool { return StartedBefore(ss[i], ss[j]) })
+}
+
+// SortStatus sorts waiting, then working, then idle; most recent first
 // within each.
-func SortDefault(ss []Session) {
+func SortStatus(ss []Session) {
 	sort.SliceStable(ss, func(i, j int) bool {
 		a, b := ss[i], ss[j]
 		if a.Status.Rank() != b.Status.Rank() {

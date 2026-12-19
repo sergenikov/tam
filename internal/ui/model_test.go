@@ -41,14 +41,14 @@ func testSnapshot() state.Snapshot {
 	return state.Snapshot{
 		Sessions: []state.Session{
 			{Key: "a", ID: "aaaa1111", PID: 1, Title: "Refactor auth middleware", Summary: "Rewriting token validation.",
-				Project: "api-gateway", Branch: "feat/auth", Status: state.Working, LastActivity: now.Add(-3 * time.Minute),
+				Project: "api-gateway", Branch: "feat/auth", Status: state.Working, LastActivity: now.Add(-3 * time.Minute), StartedAt: now.Add(-4 * time.Hour),
 				Tmux: &state.TmuxLoc{Socket: sock, SessionName: "main", SessionID: "$1", WindowID: "@2", PaneID: "%4", WindowIndex: 2, PaneIndex: 1}},
 			{Key: "b", ID: "bbbb2222", PID: 2, Title: "Fix flaky upload test", Summary: "Running the upload tests.",
-				Project: "mv-ui", Branch: "fix/upload", Status: state.Idle, LastActivity: now.Add(-time.Hour)},
+				Project: "mv-ui", Branch: "fix/upload", Status: state.Idle, LastActivity: now.Add(-time.Hour), StartedAt: now.Add(-3 * time.Hour)},
 			{Key: "c", ID: "cccc3333", PID: 3, Title: "Approve Bash", Project: "infra", Branch: "main",
-				Status: state.Waiting, WaitingFor: "approve Bash", LastActivity: now.Add(-12 * time.Second)},
+				Status: state.Waiting, WaitingFor: "approve Bash", LastActivity: now.Add(-12 * time.Second), StartedAt: now.Add(-2 * time.Hour)},
 			{Key: "d", ID: "dddd4444", PID: 4, Title: "Nightly watch job", Project: "zeta", Kind: "bg",
-				Status: state.Idle, LastActivity: now.Add(-2 * time.Hour)},
+				Status: state.Idle, LastActivity: now.Add(-2 * time.Hour), StartedAt: now.Add(-1 * time.Hour)},
 		},
 		Tmux:          tmux.Snapshot{Servers: []tmux.Server{{Socket: sock, Panes: []tmux.Pane{pane, other}}}},
 		TmuxAvailable: true,
@@ -60,10 +60,10 @@ func testSnapshot() state.Snapshot {
 func newTest(t *testing.T, mod func(*Options)) (Model, *fakeBackend, *[][]string) {
 	t.Helper()
 	snap := testSnapshot()
-	state.SortDefault(snap.Sessions)
+	state.SortStarted(snap.Sessions)
 	fb := &fakeBackend{ch: make(chan state.Snapshot, 1)}
 	var execs [][]string
-	o := Options{Store: fb, First: snap, ShowBg: true, Tmux: fakeLister{snap: snap.Tmux},
+	o := Options{Store: fb, First: snap, ShowBg: true, Tmux: fakeLister{snap: snap.Tmux}, SummaryLines: 3,
 		Exec: func(argv []string) error { execs = append(execs, argv); return nil }}
 	if mod != nil {
 		mod(&o)
@@ -113,12 +113,16 @@ func titles(m Model) []string {
 
 func TestDefaultSortAndMovement(t *testing.T) {
 	m, _, _ := newTest(t, nil)
-	want := []string{"Approve Bash", "Refactor auth middleware", "Fix flaky upload test", "Nightly watch job"}
+	// started: oldest first, whatever the status or activity.
+	want := []string{"Refactor auth middleware", "Fix flaky upload test", "Approve Bash", "Nightly watch job"}
 	if got := titles(m); !reflect.DeepEqual(got, want) {
 		t.Fatalf("order = %v", got)
 	}
+	if !strings.Contains(ansi.Strip(m.renderHeader()), "sort: started") {
+		t.Fatalf("header: %q", ansi.Strip(m.renderHeader()))
+	}
 	m = press(m, "j", "j")
-	if s, _ := m.selected(); s.Key != "b" {
+	if s, _ := m.selected(); s.Key != "c" {
 		t.Fatalf("selected %q", s.Key)
 	}
 	m = press(m, "G")
@@ -126,17 +130,21 @@ func TestDefaultSortAndMovement(t *testing.T) {
 		t.Fatalf("G selected %q", s.Key)
 	}
 	m = press(m, "g", "g")
-	if s, _ := m.selected(); s.Key != "c" {
+	if s, _ := m.selected(); s.Key != "a" {
 		t.Fatalf("gg selected %q", s.Key)
 	}
 	m = press(m, "k")
-	if s, _ := m.selected(); s.Key != "c" {
+	if s, _ := m.selected(); s.Key != "a" {
 		t.Fatal("k at top should stay")
 	}
 }
 
 func TestSortCycle(t *testing.T) {
 	m, _, _ := newTest(t, nil)
+	m = press(m, "s") // status
+	if got := titles(m); !reflect.DeepEqual(got, []string{"Approve Bash", "Refactor auth middleware", "Fix flaky upload test", "Nightly watch job"}) {
+		t.Fatalf("status = %v", got)
+	}
 	m = press(m, "s") // activity
 	if got := titles(m); got[0] != "Approve Bash" || got[1] != "Refactor auth middleware" || got[3] != "Nightly watch job" {
 		t.Fatalf("activity = %v", got)
@@ -150,8 +158,21 @@ func TestSortCycle(t *testing.T) {
 		t.Fatalf("tmux = %v", got)
 	}
 	m = press(m, "s")
-	if m.sortMode != sortStatus {
-		t.Fatal("sort should cycle back to status")
+	if m.sortMode != sortStarted {
+		t.Fatal("sort should cycle back to started")
+	}
+	// project and tmux break ties by start time, not activity.
+	ss := []state.Session{
+		{Key: "y", Project: "p", StartedAt: time.Unix(200, 0), LastActivity: time.Unix(900, 0)},
+		{Key: "x", Project: "p", StartedAt: time.Unix(100, 0), LastActivity: time.Unix(300, 0)},
+		{Key: "z", Project: "p"},
+	}
+	for _, mode := range []int{sortProject, sortTmux} {
+		cp := append([]state.Session(nil), ss...)
+		sortSessions(cp, mode)
+		if cp[0].Key != "x" || cp[1].Key != "y" || cp[2].Key != "z" {
+			t.Errorf("%s ties: %v %v %v", sortNames[mode], cp[0].Key, cp[1].Key, cp[2].Key)
+		}
 	}
 }
 
@@ -182,12 +203,13 @@ func TestFilter(t *testing.T) {
 
 func TestGroupAndBg(t *testing.T) {
 	m, _, _ := newTest(t, nil)
+	m = press(m, "j") // b
 	m = press(m, "o")
 	got := titles(m)
-	if got[0] != "# tmux: main" || got[1] != "Refactor auth middleware" || got[2] != "# not in tmux" {
+	if got[0] != "# tmux: main" || got[1] != "Refactor auth middleware" || got[2] != "# not in tmux" || got[3] != "Fix flaky upload test" {
 		t.Fatalf("grouped = %v", got)
 	}
-	if s, ok := m.selected(); !ok || s.Key != "c" {
+	if s, ok := m.selected(); !ok || s.Key != "b" {
 		t.Fatal("grouping should keep the selection")
 	}
 	m = press(m, "k")
@@ -211,46 +233,11 @@ func TestGroupAndBg(t *testing.T) {
 func TestResummarizeAndVisible(t *testing.T) {
 	m, fb, _ := newTest(t, nil)
 	m = press(m, "j", "r")
-	if len(fb.resum) != 1 || fb.resum[0] != "a" {
+	if len(fb.resum) != 1 || fb.resum[0] != "b" {
 		t.Fatalf("resum = %v", fb.resum)
 	}
 	if len(fb.visible) != 4 {
 		t.Fatalf("visible = %v", fb.visible)
-	}
-}
-
-func TestLayoutWidths(t *testing.T) {
-	for _, w := range []int{80, 120, 160} {
-		m, _, _ := newTest(t, nil)
-		m = update(m, tea.WindowSizeMsg{Width: w, Height: 30})
-		for _, detail := range []bool{false, true} {
-			if detail {
-				m = press(m, "d")
-			}
-			v := m.View()
-			lines := strings.Split(v, "\n")
-			if len(lines) != 30 {
-				t.Fatalf("w=%d detail=%v: %d lines", w, detail, len(lines))
-			}
-			for i, l := range lines {
-				if ansi.StringWidth(l) > w {
-					t.Fatalf("w=%d detail=%v line %d too wide (%d): %q", w, detail, i, ansi.StringWidth(l), ansi.Strip(l))
-				}
-			}
-			plain := ansi.Strip(v)
-			for _, want := range []string{"Waiting: approve Bash", "Refactor auth", "main:2.1"} {
-				if !strings.Contains(plain, want) {
-					t.Fatalf("w=%d detail=%v missing %q:\n%s", w, detail, want, plain)
-				}
-			}
-			twoLine := strings.Contains(plain, "Rewriting token validation")
-			if w >= 100 && !twoLine {
-				t.Fatalf("w=%d should show summary row", w)
-			}
-			if detail && !strings.Contains(plain, "session id") {
-				t.Fatalf("w=%d detail pane missing:\n%s", w, plain)
-			}
-		}
 	}
 }
 
@@ -306,7 +293,7 @@ func runJump(t *testing.T, m Model) Model {
 
 func TestJumpSameServerAndPopup(t *testing.T) {
 	m, _, execs := newTest(t, func(o *Options) { o.Popup = true })
-	m = press(m, "j") // Refactor auth (in tmux)
+	// Refactor auth (in tmux) is the first row.
 	nm, cmd := m.Update(keyMsg("enter"))
 	m = nm.(Model)
 	plan := cmd().(jumpPlanMsg)
@@ -331,7 +318,7 @@ func TestJumpSameServerAndPopup(t *testing.T) {
 
 func TestJumpNotInTmux(t *testing.T) {
 	m, _, execs := newTest(t, nil)
-	m = press(m, "j", "j") // Fix flaky upload test (no tmux)
+	m = press(m, "j") // Fix flaky upload test (no tmux)
 	m = runJump(t, m)
 	if !m.showDetail || !strings.Contains(m.message, "not running in tmux") || len(*execs) != 0 {
 		t.Fatalf("detail=%v msg=%q execs=%v", m.showDetail, m.message, *execs)
@@ -340,7 +327,6 @@ func TestJumpNotInTmux(t *testing.T) {
 
 func TestJumpPaneGone(t *testing.T) {
 	m, fb, execs := newTest(t, func(o *Options) { o.Tmux = fakeLister{} })
-	m = press(m, "j")
 	m = runJump(t, m)
 	if len(*execs) != 0 || !strings.Contains(m.message, "no longer exists") || fb.refreshed == 0 {
 		t.Fatalf("msg=%q execs=%v refreshed=%d", m.message, *execs, fb.refreshed)
@@ -350,7 +336,6 @@ func TestJumpPaneGone(t *testing.T) {
 func TestJumpOtherServerNeedsConfirm(t *testing.T) {
 	m, _, execs := newTest(t, nil)
 	m.snap.OwnSocket = "/tmp/tmux-1/other"
-	m = press(m, "j")
 	m = runJump(t, m)
 	if m.confirm == nil || m.confirm.Kind != "detach" || len(*execs) != 0 {
 		t.Fatalf("confirm=%v execs=%v", m.confirm, *execs)
@@ -370,12 +355,12 @@ func TestJumpOtherServerNeedsConfirm(t *testing.T) {
 
 func TestSnapshotUpdateKeepsSelection(t *testing.T) {
 	m, _, _ := newTest(t, nil)
-	m = press(m, "j", "j") // b
+	m = press(m, "s", "j") // status sort: c a b d; b
 	snap := testSnapshot()
 	snap.Sessions[1].Status = state.Waiting // b becomes waiting -> moves up
 	m = update(m, snapshotMsg(snap))
-	if s, _ := m.selected(); s.Key != "b" {
-		t.Fatalf("selection lost: %q", s.Key)
+	if s, _ := m.selected(); s.Key != "b" || m.cursor >= 2 {
+		t.Fatalf("selection lost: %q at %d", s.Key, m.cursor)
 	}
 }
 

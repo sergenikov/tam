@@ -224,15 +224,16 @@ func runTUI(g *globals) int {
 	go a.store.Run(ctx)
 
 	m := ui.New(ui.Options{
-		Store:      a.store,
-		First:      first,
-		Popup:      g.popup,
-		ShowBg:     a.cfg.ShowBg,
-		TwoLine:    a.cfg.UI.TwoLineRows,
-		TmuxBinary: a.cfg.Tmux.Binary,
-		Tmux:       tmux.NewClient(a.cfg.Tmux.Binary),
-		Viewer:     viewerOptions(a.cfg.Viewer, g),
-		Logger:     a.logger,
+		Store:        a.store,
+		First:        first,
+		Popup:        g.popup,
+		ShowBg:       a.cfg.ShowBg,
+		SummaryLines: a.cfg.UI.SummaryLines,
+		Glyphs:       glyphMode(os.Getenv, a.logger),
+		TmuxBinary:   a.cfg.Tmux.Binary,
+		Tmux:         tmux.NewClient(a.cfg.Tmux.Binary),
+		Viewer:       viewerOptions(a.cfg.Viewer, g),
+		Logger:       a.logger,
 	})
 	// 15 fps is plenty for a status list; the default 60 fps renderer ticker
 	// was a measurable share of idle CPU.
@@ -246,6 +247,37 @@ func runTUI(g *globals) int {
 		fmt.Fprintln(os.Stderr, fm.ExitMessage())
 	}
 	return 0
+}
+
+// glyphMode picks the switch marker: TAM_GLYPHS=emoji|text if set (one
+// config file is often shared by terminals with different fonts), else text
+// for obviously non-UTF-8 setups (a console TERM, or a locale without
+// UTF-8), else emoji. No query can tell whether the font draws the emoji
+// two cells wide; TAM_GLYPHS=text is the fix when it doesn't.
+func glyphMode(getenv func(string) string, logger *slog.Logger) string {
+	switch v := getenv("TAM_GLYPHS"); v {
+	case "emoji", "text":
+		return v
+	case "":
+	default:
+		logger.Debug("TAM_GLYPHS ignored (emoji | text)", "value", v)
+	}
+	term := getenv("TERM")
+	if term == "dumb" || term == "linux" || strings.HasPrefix(term, "vt") || strings.HasPrefix(term, "cons") {
+		return "text"
+	}
+	locale := ""
+	for _, k := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if v := getenv(k); v != "" {
+			locale = v
+			break
+		}
+	}
+	l := strings.ToLower(locale)
+	if !strings.Contains(l, "utf-8") && !strings.Contains(l, "utf8") {
+		return "text"
+	}
+	return "emoji"
 }
 
 // viewerOptions merges the [viewer] config with --viewer and --follow.

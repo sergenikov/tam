@@ -46,11 +46,11 @@ func viewerSnapshot(clients ...tmux.ClientInfo) state.Snapshot {
 	}
 	return state.Snapshot{
 		Sessions: []state.Session{
-			{Key: "a", ID: "aaaa", PID: 1, Title: "Auth", Status: state.Waiting, LastActivity: now,
+			{Key: "a", ID: "aaaa", PID: 1, Title: "Auth", Status: state.Waiting, LastActivity: now, StartedAt: now.Add(-3 * time.Hour),
 				Tmux: &state.TmuxLoc{Socket: sock, SessionName: "main", SessionID: "$1", WindowID: "@2", PaneID: "%4", WindowIndex: 2, PaneIndex: 1}},
-			{Key: "e", ID: "eeee", PID: 2, Title: "Elsewhere", Status: state.Idle, LastActivity: now.Add(-time.Minute),
+			{Key: "e", ID: "eeee", PID: 2, Title: "Elsewhere", Status: state.Idle, LastActivity: now.Add(-time.Minute), StartedAt: now.Add(-2 * time.Hour),
 				Tmux: &state.TmuxLoc{Socket: otherSock, SessionName: "x", SessionID: "$0", WindowID: "@0", PaneID: "%0"}},
-			{Key: "b", ID: "bbbb", PID: 3, Title: "No tmux", Status: state.Idle, LastActivity: now.Add(-time.Hour)},
+			{Key: "b", ID: "bbbb", PID: 3, Title: "No tmux", Status: state.Idle, LastActivity: now.Add(-time.Hour), StartedAt: now.Add(-1 * time.Hour)},
 		},
 		Tmux:          tmux.Snapshot{Servers: []tmux.Server{srvA, srvB}, At: now.Add(-time.Second)},
 		TmuxAvailable: true,

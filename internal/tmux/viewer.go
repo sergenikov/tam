@@ -270,8 +270,27 @@ type Decision struct {
 // choice, then the plan. tmuxPath should be absolute (the viewer's PATH may
 // differ from tam's).
 func Decide(snap Snapshot, own Own, sel Selection, target Pane, tmuxPath string) Decision {
+	return NewDecider(snap, own, sel, tmuxPath).Decide(target)
+}
+
+// Decider is the per-snapshot part of Decide (tam's own clients and
+// sessions, the viewer choice), so many targets can be decided cheaply.
+type Decider struct {
+	snap     Snapshot
+	ov       OwnView
+	pk       Pick
+	tmuxPath string
+}
+
+// NewDecider resolves tam's own view and picks the viewer once.
+func NewDecider(snap Snapshot, own Own, sel Selection, tmuxPath string) Decider {
 	ov := own.View(snap)
-	pk := PickViewer(snap, ov, sel)
+	return Decider{snap: snap, ov: ov, pk: PickViewer(snap, ov, sel), tmuxPath: tmuxPath}
+}
+
+// Decide is Decide for one target.
+func (dc Decider) Decide(target Pane) Decision {
+	snap, ov, pk, tmuxPath := dc.snap, dc.ov, dc.pk, dc.tmuxPath
 	d := Decision{Pick: pk}
 	var viewer *ClientInfo
 	if pk.OK {

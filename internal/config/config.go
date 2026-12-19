@@ -70,8 +70,14 @@ type Viewer struct {
 
 // UI settings.
 type UI struct {
-	TwoLineRows string `toml:"two_line_rows"` // auto | always | never
+	// SummaryLines is how many wrapped summary lines sit under each title
+	// (0 = one-line rows). Every row reserves them, so rows never change
+	// height when a summary changes.
+	SummaryLines int `toml:"summary_lines"`
 }
+
+// MaxSummaryLines bounds ui.summary_lines.
+const MaxSummaryLines = 10
 
 // Default returns the default configuration.
 func Default() Config {
@@ -90,7 +96,7 @@ func Default() Config {
 			Binary:       "tmux",
 			PollInterval: Duration{2 * time.Second},
 		},
-		UI: UI{TwoLineRows: "auto"},
+		UI: UI{SummaryLines: 3},
 		Viewer: Viewer{
 			Mode:           "auto",
 			OnNoViewer:     "launch",
@@ -132,8 +138,12 @@ func Load(path string, explicit bool) (Config, error) {
 		}
 		return cfg, err
 	}
-	if _, err := toml.Decode(string(data), &cfg); err != nil {
+	md, err := toml.Decode(string(data), &cfg)
+	if err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
+	if md.IsDefined("ui", "two_line_rows") {
+		return cfg, fmt.Errorf("%s: ui.two_line_rows was removed: summaries now wrap under each title; use ui.summary_lines (0 = one-line rows)", path)
 	}
 	return cfg, cfg.Validate()
 }
@@ -141,12 +151,8 @@ func Load(path string, explicit bool) (Config, error) {
 // Validate checks enumerated values and fills zero values with defaults.
 func (c *Config) Validate() error {
 	d := Default()
-	switch c.UI.TwoLineRows {
-	case "auto", "always", "never":
-	case "":
-		c.UI.TwoLineRows = "auto"
-	default:
-		return fmt.Errorf("ui.two_line_rows: unknown value %q", c.UI.TwoLineRows)
+	if c.UI.SummaryLines < 0 || c.UI.SummaryLines > MaxSummaryLines {
+		return fmt.Errorf("ui.summary_lines: %d is out of range (0–%d)", c.UI.SummaryLines, MaxSummaryLines)
 	}
 	if c.Summarizer.Model == "" {
 		c.Summarizer.Model = d.Summarizer.Model

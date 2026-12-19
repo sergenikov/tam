@@ -111,21 +111,112 @@ func fit(s string, w int) string {
 
 // --- layout ---
 
-func (m Model) twoLine() bool {
-	switch m.o.TwoLine {
-	case "always":
-		return true
-	case "never":
-		return false
-	}
-	return m.width >= 100
+// Session row geometry. Line 1 is: status glyph, space, switch marker (2
+// cells), space, title, then project, branch, tmux location and age, each
+// after a space. Summary lines are indented to the title.
+const (
+	rowPrefixW = 5
+	projW      = 14
+	branchW    = 16
+	tmuxW      = 12
+	ageW       = 4
+	// minTitleW: columns drop (branch, then project, then tmux location)
+	// while the title would be narrower than this.
+	minTitleW = 20
+	// minBadgeTitleW: below this much title text, badges move from line 1
+	// to the start of the summary.
+	minBadgeTitleW = 12
+)
+
+// Switch markers: Enter switches to this session from where tam runs.
+const (
+	markerEmoji = "💻" // U+1F4BB: emoji presentation by default, 2 cells everywhere
+	markerText  = ">_"
+)
+
+// rowLayout is the session-row geometry for one list width. All rows of a
+// list share it, so columns line up.
+type rowLayout struct {
+	w                    int
+	titleW               int
+	sumColW              int // one-line rows (summary_lines = 0): summary column, 0 = none
+	sumW                 int // width of the summary lines under the title
+	project, branch, loc bool
 }
 
-func (m Model) rowHeight() int {
-	if m.twoLine() {
-		return 2
+func (m Model) layout(w int) rowLayout {
+	l := rowLayout{w: w, project: true, branch: true, loc: true}
+	fixed := func() int {
+		n := rowPrefixW + 1 + ageW
+		if l.project {
+			n += projW + 1
+		}
+		if l.branch {
+			n += branchW + 1
+		}
+		if l.loc {
+			n += tmuxW + 1
+		}
+		return n
 	}
-	return 1
+	for _, col := range []*bool{&l.branch, &l.project, &l.loc} {
+		if w-fixed() >= minTitleW {
+			break
+		}
+		*col = false
+	}
+	l.titleW = w - fixed()
+	if m.o.SummaryLines == 0 && w >= 90 {
+		l.sumColW = l.titleW / 2
+		l.titleW -= l.sumColW + 1
+	}
+	l.titleW = max(1, l.titleW)
+	l.sumW = max(1, w-rowPrefixW)
+	return l
+}
+
+// sessionLines is the height of every session row: line 1 plus
+// summary_lines, whatever the summary's length, so a summary changing never
+// moves another row.
+func (m Model) sessionLines() int { return 1 + max(0, m.o.SummaryLines) }
+
+// rowLines is the height of row i (group headers are one line).
+func (m Model) rowLines(i int) int {
+	if m.rows[i].header != "" {
+		return 1
+	}
+	return m.sessionLines()
+}
+
+// linesBetween is the height of rows [a, b).
+func (m Model) linesBetween(a, b int) int {
+	n := 0
+	for i := max(0, a); i < b && i < len(m.rows); i++ {
+		n += m.rowLines(i)
+	}
+	return n
+}
+
+// maxOffset is the smallest offset whose rows to the end fit in lh lines,
+// so there's no empty space at the bottom while rows are hidden above.
+func (m Model) maxOffset(lh int) int {
+	o, acc := len(m.rows), 0
+	for o > 0 && acc+m.rowLines(o-1) <= lh {
+		o--
+		acc += m.rowLines(o)
+	}
+	return max(0, min(o, len(m.rows)-1))
+}
+
+// offsetFor is the offset that puts row cursor's first line closest to
+// screen line `line` of the list without going past it.
+func (m Model) offsetFor(cursor, line int) int {
+	o, acc := cursor, 0
+	for o > 0 && acc+m.rowLines(o-1) <= line {
+		o--
+		acc += m.rowLines(o)
+	}
+	return o
 }
 
 func (m Model) detailRight() bool { return m.width >= 140 }
@@ -152,6 +243,9 @@ func (m Model) listSize() (int, int) {
 			if h-dh < 3 {
 				dh = h - 3
 			}
+			if dh < 2 {
+				dh = 0 // no room for a detail pane (border + 1 line)
+			}
 			h -= dh
 		}
 	}
@@ -163,15 +257,23 @@ func (m Model) listSize() (int, int) {
 
 func (m Model) listHeight() int { _, h := m.listSize(); return h }
 
+// visibleRange is the rows drawn: whole rows from the offset while they
+// fit, and at least one (clipped) row in a tiny window.
 func (m Model) visibleRange() (int, int) {
 	if m.view == viewTmux {
 		return m.toffset, m.toffset + m.listHeight()
 	}
-	n := m.listHeight() / m.rowHeight()
-	if n < 1 {
-		n = 1
+	lh := m.listHeight()
+	start := clamp(m.offset, 0, len(m.rows))
+	end, acc := start, 0
+	for end < len(m.rows) && acc+m.rowLines(end) <= lh {
+		acc += m.rowLines(end)
+		end++
 	}
-	return m.offset, m.offset + n
+	if end == start && start < len(m.rows) {
+		end++
+	}
+	return start, end
 }
 
 func (m *Model) clampScroll() {
@@ -186,17 +288,23 @@ func (m *Model) clampScroll() {
 		m.toffset = clamp(m.toffset, 0, max(0, len(m.trows)-h))
 		return
 	}
-	n := m.listHeight() / m.rowHeight()
-	if n < 1 {
-		n = 1
+	if len(m.rows) == 0 {
+		m.offset = 0
+		return
 	}
-	if m.cursor < m.offset {
-		m.offset = m.cursor
+	lh := m.listHeight()
+	c := clamp(m.cursor, 0, len(m.rows)-1)
+	if c < m.offset {
+		m.offset = c
+		// Keep the group header above the cursor in view.
+		if c > 0 && m.rows[c-1].header != "" && m.linesBetween(c-1, c+1) <= lh {
+			m.offset = c - 1
+		}
 	}
-	if m.cursor >= m.offset+n {
-		m.offset = m.cursor - n + 1
+	for m.offset < c && m.linesBetween(m.offset, c+1) > lh {
+		m.offset++
 	}
-	m.offset = clamp(m.offset, 0, max(0, len(m.rows)-n))
+	m.offset = clamp(m.offset, 0, m.maxOffset(lh))
 }
 
 // --- rendering ---
@@ -314,6 +422,9 @@ func (m Model) renderSessions() string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, padLines(list, lh, lw), " ", detail)
 	}
 	dh := m.bodyHeight() - lh
+	if dh < 2 {
+		return list
+	}
 	detail := ""
 	if ok {
 		detail = m.renderDetail(s, m.width)
@@ -331,100 +442,131 @@ func (m Model) renderList(w, h int) string {
 		}
 		return styleDim.Render(msg)
 	}
-	two := m.twoLine()
+	l := m.layout(w)
+	switchable := m.switchable()
 	vsock, vpane := m.viewerMarker()
 	start, end := m.visibleRange()
 	var out []string
-	for i := start; i < end && i < len(m.rows); i++ {
+	for i := start; i < end; i++ {
 		r := m.rows[i]
 		if r.header != "" {
 			out = append(out, fit(styleGroup.Render("▾ "+r.header), w))
-			if two {
-				out = append(out, "")
-			}
 			continue
 		}
 		mark := r.session.Tmux != nil && vpane != "" && r.session.Tmux.Socket == vsock && r.session.Tmux.PaneID == vpane
-		l1, l2 := m.renderRow(r.session, w, two, mark)
-		if i == m.cursor {
-			l1 = styleSelected.Render(ansi.Strip(l1))
-		}
-		out = append(out, l1)
-		if two {
-			out = append(out, l2)
-		}
+		out = append(out, m.renderRow(r.session, l, switchable(r.session), mark, i == m.cursor)...)
 	}
-	_ = h
+	_ = h // a row taller than the list is clipped by padLines
 	return strings.Join(out, "\n")
 }
 
-// renderRow renders one session as one or two lines of width w.
-// mark puts ▸ before the tmux location of the viewer's current pane.
-func (m Model) renderRow(s state.Session, w int, two, mark bool) (string, string) {
-	const projW, branchW, tmuxW, ageW = 14, 16, 12, 4
-	// glyph cell (2) and the separators after each cell.
-	fixed := 2 + 1 + 1 + projW + 1 + branchW + 1 + tmuxW + 1 + ageW
-	summaryW := 0
-	if !two {
-		// One-line mode: summary is squeezed into its own column when there's room.
-		if w >= 90 {
-			summaryW = (w - fixed) / 2
-		}
+// marker is the switch-marker glyph for the configured mode.
+func (m Model) marker() string {
+	if m.o.Glyphs == "text" {
+		return markerText
 	}
-	titleW := w - fixed - summaryW
-	if summaryW > 0 {
-		titleW--
-	}
-	if titleW < 8 {
-		titleW = 8
-	}
+	return markerEmoji
+}
 
+// renderRow renders one session as 1 + summary_lines lines, each exactly
+// l.w cells wide. switchable puts the marker before the title; mark puts ▸
+// before the tmux location of the viewer's current pane; selected reverses
+// line 1 and the first cell of each summary line.
+func (m Model) renderRow(s state.Session, l rowLayout, switchable, mark, selected bool) []string {
 	title := s.Title
 	if s.Status == state.Waiting && s.WaitingFor != "" && s.SummaryState != state.SummaryOK {
 		title = "Waiting: " + s.WaitingFor
 	}
-	badges := m.badges(s)
+	tags, warn := badgeParts(s)
 	titleCell := title
-	if badges != "" {
+	sumPrefix := ""
+	if len(tags) > 0 || warn {
+		badges := renderBadges(tags, warn)
 		bw := ansi.StringWidth(badges)
-		titleCell = fit(title, max(1, titleW-bw-1)) + " " + badges
+		if l.titleW-bw-1 >= minBadgeTitleW || m.o.SummaryLines == 0 {
+			titleCell = fit(title, max(1, l.titleW-bw-1)) + " " + badges
+		} else {
+			// Too narrow for both: keep the title readable and put the
+			// badges in front of the summary.
+			sumPrefix = ansi.Strip(badges) + " "
+		}
 	}
-	titleCell = fit(titleCell, titleW)
+	titleCell = fit(titleCell, l.titleW)
 	if s.Status == state.Waiting {
 		titleCell = styleWaiting.Render(titleCell)
 	} else if s.Status == state.Idle {
 		titleCell = styleDim.Render(titleCell)
 	}
-	loc := "—"
-	if s.Tmux != nil {
-		loc = s.Tmux.String()
-		if mark {
-			loc = "▸" + loc
+	marker := "  "
+	if switchable {
+		marker = m.marker()
+	}
+	cells := []string{m.glyph(s.Status) + " " + marker, titleCell}
+	if l.sumColW > 0 {
+		cells = append(cells, styleDim.Render(fit(s.Summary, l.sumColW)))
+	}
+	if l.project {
+		cells = append(cells, fit(s.Project, projW))
+	}
+	if l.branch {
+		cells = append(cells, styleDim.Render(fit(orDash(s.Branch), branchW)))
+	}
+	if l.loc {
+		loc := "—"
+		if s.Tmux != nil {
+			loc = s.Tmux.String()
+			if mark {
+				loc = "▸" + loc
+			}
 		}
+		cells = append(cells, fit(loc, tmuxW))
 	}
-	cells := []string{
-		m.glyph(s.Status) + " ",
-		titleCell,
+	cells = append(cells, styleDim.Render(fmt.Sprintf("%*s", ageW, Ago(m.now, s.LastActivity))))
+	line1 := fit(strings.Join(cells, " "), l.w)
+	if selected {
+		line1 = styleSelected.Render(ansi.Strip(line1))
 	}
-	if summaryW > 0 {
-		cells = append(cells, styleDim.Render(fit(s.Summary, summaryW)))
+	lines := []string{line1}
+	if m.o.SummaryLines <= 0 {
+		return lines
 	}
-	cells = append(cells,
-		fit(s.Project, projW),
-		styleDim.Render(fit(orDash(s.Branch), branchW)),
-		fit(loc, tmuxW),
-		styleDim.Render(fmt.Sprintf("%*s", ageW, Ago(m.now, s.LastActivity))),
-	)
-	line1 := strings.Join(cells, " ")
-	line2 := ""
-	if two {
-		sum := s.Summary
-		if sum == "" {
-			sum = "…"
+	indent := strings.Repeat(" ", rowPrefixW)
+	if selected {
+		indent = styleSelected.Render(" ") + strings.Repeat(" ", rowPrefixW-1)
+	}
+	for _, sl := range wrapSummary(sumPrefix+s.Summary, l.sumW, m.o.SummaryLines) {
+		lines = append(lines, fit(indent+styleDim.Render(fit(sl, l.sumW)), l.w))
+	}
+	return lines
+}
+
+// wrapSummary wraps text (whitespace collapsed; "…" when empty) to width w,
+// word by word, hard-breaking words longer than w. It returns exactly n
+// lines: blank ones pad a short summary, and a longer one is cut with "…".
+func wrapSummary(text string, w, n int) []string {
+	out := make([]string, n)
+	if n <= 0 {
+		return out
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		text = "…"
+	}
+	w = max(1, w)
+	lines := strings.Split(ansi.Wrap(text, w, ""), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	if len(lines) > n {
+		lines = lines[:n]
+		last := lines[n-1]
+		if ansi.StringWidth(last)+1 > w {
+			last = strings.TrimRight(ansi.Truncate(last, w-1, ""), " ")
 		}
-		line2 = "   " + styleDim.Render(fit(sum, w-3))
+		lines[n-1] = last + "…"
 	}
-	return line1, line2
+	copy(out, lines)
+	return out
 }
 
 func orDash(s string) string {
@@ -434,7 +576,9 @@ func orDash(s string) string {
 	return s
 }
 
-func (m Model) badges(s state.Session) string {
+// badgeParts is a session's tags ([bg,sdk,…]) and whether it has a summary
+// error (⚠).
+func badgeParts(s state.Session) ([]string, bool) {
 	var b []string
 	if s.IsBg() {
 		b = append(b, "bg")
@@ -448,11 +592,15 @@ func (m Model) badges(s state.Session) string {
 	if s.SummaryState == state.SummaryNone {
 		b = append(b, "no-summary")
 	}
+	return b, s.SummaryErr != ""
+}
+
+func renderBadges(b []string, warn bool) string {
 	out := ""
 	if len(b) > 0 {
 		out = styleBadge.Render("[" + strings.Join(b, ",") + "]")
 	}
-	if s.SummaryErr != "" {
+	if warn {
 		if out != "" {
 			out += " "
 		}
@@ -573,7 +721,7 @@ func (m Model) renderHelp() string {
 		h := k.Help()
 		b.WriteString(fmt.Sprintf("  %-12s %s\n", h.Key, h.Desc))
 	}
-	b.WriteString("\n" + styleDim.Render("Glyphs: ● working  ◐ waiting for input  ○ idle   Badges: [bg] [sdk] [no-summary] ⚠ summary error"))
+	b.WriteString("\n" + styleDim.Render("Glyphs: ● working  ◐ waiting for input  ○ idle  "+m.marker()+" Enter switches to it   Badges: [bg] [sdk] [no-summary] ⚠ summary error"))
 	return b.String()
 }
 

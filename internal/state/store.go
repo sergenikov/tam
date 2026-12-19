@@ -395,6 +395,12 @@ func (s *Store) readSessionFile(root, path string) bool {
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			s.o.Logger.Debug("session file skipped", "path", path, "err", err)
+			if _, known := s.byPath[path]; known {
+				// A half-written or briefly unreadable file: keep the
+				// session (and its place in the list). The liveness sweep
+				// still drops it when its process exits.
+				return false
+			}
 		}
 		return s.dropPath(path)
 	}
@@ -921,7 +927,7 @@ func (s *Store) snapshot() Snapshot {
 	for _, x := range s.sessions {
 		snap.Sessions = append(snap.Sessions, s.view(x))
 	}
-	SortDefault(snap.Sessions)
+	SortStarted(snap.Sessions)
 	return snap
 }
 

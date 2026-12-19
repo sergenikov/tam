@@ -186,7 +186,7 @@ Further rules:
 ## 6. User interface
 
 ### 6.1 Sessions view (default)
-One row per session (two lines when the terminal is ≥ 100 columns wide: title row + dim summary row; otherwise summary is truncated into a column):
+Row layout, default order and the switch marker were changed by `SPEC-list-layout.md`, which takes precedence over this section. One row per session (two lines when the terminal is ≥ 100 columns wide: title row + dim summary row; otherwise summary is truncated into a column):
 
 ```
  ● Refactor auth middleware          api-gateway  feat/auth   main:2.1   3m
@@ -196,7 +196,7 @@ One row per session (two lines when the terminal is ≥ 100 columns wide: title 
 ```
 - Status glyph: working (animated spinner, only while visible), waiting (highlighted, attention colour), idle (dim). Badges: `bg`, `sdk`, `no-summary`, `⚠`.
 - Columns: status, title, project, branch, tmux location (`session:window.pane`, `—` if none), last activity (relative).
-- Default sort: waiting, then working, then idle; within each, most recent activity first. `s` cycles sort: status / activity / project / tmux.
+- Default sort (superseded by `SPEC-list-layout.md` §4: oldest session first): waiting, then working, then idle; within each, most recent activity first. `s` cycles sort: started / status / activity / project / tmux.
 - `o` toggles grouping by tmux session.
 - All externally sourced strings (session names, cwd, tmux names, transcript text, model output) are stripped of control characters and escape sequences before rendering.
 
@@ -252,7 +252,7 @@ sockets = []                     # extra tmux socket paths
 poll_interval = "2s"
 
 [ui]
-two_line_rows = "auto"           # auto | always | never
+summary_lines = 3                # wrapped summary lines under each title; 0 = one-line rows (SPEC-list-layout.md)
 ```
 
 ## 9. Platform notes

@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/sergenikov/tam/internal/state"
 	"github.com/sergenikov/tam/internal/textutil"
 	"github.com/sergenikov/tam/internal/tmux"
 )
@@ -185,6 +186,39 @@ func (m *Model) jumpPrimary() tea.Cmd {
 		return m.jumpInPlace(t)
 	}
 	return m.jumpViewer(t, false)
+}
+
+// switchable returns a check for the list's switch marker: whether Enter on
+// a session would switch a terminal to it from where tam runs now. It makes
+// the same decision as jumpPrimary/handleViewerPlan, on the current
+// snapshot. In place (popup, viewer mode off, no TMUX_PANE) every session
+// with a pane qualifies; with a viewer, targets in tam's own session, a
+// stale pin, a shared session and on_no_viewer = "message" don't.
+func (m Model) switchable() func(state.Session) bool {
+	if !m.viewerActive() {
+		return func(s state.Session) bool { return s.Tmux != nil }
+	}
+	dc := tmux.NewDecider(m.snap.Tmux, m.own(), m.selection(), m.tmuxPath())
+	pending, onNone := m.vs.pending, m.onNoViewer()
+	return func(s state.Session) bool {
+		if s.Tmux == nil {
+			return false
+		}
+		switch dc.Decide(s.Tmux.Pane()).Kind {
+		case tmux.DecideSwitch, tmux.DecideHandover:
+			return true
+		case tmux.DecideNone:
+			if pending != nil {
+				// A launch in progress takes the new target; a handover
+				// in progress refuses.
+				return pending.kind == "launch"
+			}
+			// launch opens a terminal at it; inplace (or launch with no
+			// command) jumps tam's own terminal there.
+			return onNone != "message"
+		}
+		return false
+	}
 }
 
 // jumpViewer refreshes every known server, then decides (own-session check,

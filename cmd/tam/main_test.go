@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/sergenikov/tam/internal/config"
@@ -57,5 +59,29 @@ func TestViewerOptions(t *testing.T) {
 func TestViewerWithPopupIsAnError(t *testing.T) {
 	if code := run([]string{"--popup", "--viewer", "auto"}); code != 2 {
 		t.Fatalf("exit code %d", code)
+	}
+}
+
+func TestGlyphMode(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, c := range []struct {
+		env  map[string]string
+		want string
+	}{
+		{map[string]string{"TERM": "xterm-256color", "LANG": "en_US.UTF-8"}, "emoji"},
+		{map[string]string{"TERM": "tmux-256color", "LANG": "C.UTF-8"}, "emoji"},
+		{map[string]string{"TERM": "xterm", "LC_CTYPE": "en_US.utf8"}, "emoji"},
+		{map[string]string{"TERM": "linux", "LANG": "en_US.UTF-8"}, "text"},
+		{map[string]string{"TERM": "vt100", "LANG": "en_US.UTF-8"}, "text"},
+		{map[string]string{"TERM": "xterm", "LANG": "C"}, "text"},
+		{map[string]string{"TERM": "xterm"}, "text"},
+		{map[string]string{"TERM": "xterm", "LC_ALL": "C", "LANG": "en_US.UTF-8"}, "text"},
+		{map[string]string{"TERM": "linux", "TAM_GLYPHS": "emoji"}, "emoji"},
+		{map[string]string{"TERM": "xterm", "LANG": "en_US.UTF-8", "TAM_GLYPHS": "text"}, "text"},
+		{map[string]string{"TERM": "xterm", "LANG": "en_US.UTF-8", "TAM_GLYPHS": "nope"}, "emoji"},
+	} {
+		if got := glyphMode(func(k string) string { return c.env[k] }, logger); got != c.want {
+			t.Errorf("%v: %s, want %s", c.env, got, c.want)
+		}
 	}
 }

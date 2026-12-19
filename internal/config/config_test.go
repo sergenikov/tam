@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -32,7 +33,7 @@ min_interval = "45s"
 sockets = ["/tmp/s"]
 poll_interval = "5s"
 [ui]
-two_line_rows = "never"
+summary_lines = 0
 `
 	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
@@ -42,7 +43,7 @@ two_line_rows = "never"
 		t.Fatal(err)
 	}
 	if cfg.ShowBg || cfg.Summarizer.Enabled || cfg.Summarizer.MinInterval.Duration != 45*time.Second ||
-		cfg.Tmux.PollInterval.Duration != 5*time.Second || cfg.UI.TwoLineRows != "never" ||
+		cfg.Tmux.PollInterval.Duration != 5*time.Second || cfg.UI.SummaryLines != 0 ||
 		len(cfg.ClaudeDirs) != 1 || len(cfg.Tmux.Sockets) != 1 {
 		t.Fatalf("overrides not applied: %+v", cfg)
 	}
@@ -51,11 +52,25 @@ two_line_rows = "never"
 	}
 }
 
-func TestLoadRejectsBadEnum(t *testing.T) {
+func TestSummaryLines(t *testing.T) {
+	if Default().UI.SummaryLines != 3 {
+		t.Fatalf("default summary_lines = %d", Default().UI.SummaryLines)
+	}
 	p := filepath.Join(t.TempDir(), "c.toml")
-	_ = os.WriteFile(p, []byte("[ui]\ntwo_line_rows = \"sometimes\"\n"), 0o600)
-	if _, err := Load(p, true); err == nil {
-		t.Fatal("want error")
+	_ = os.WriteFile(p, []byte("[ui]\nsummary_lines = 5\n"), 0o600)
+	if cfg, err := Load(p, true); err != nil || cfg.UI.SummaryLines != 5 {
+		t.Fatalf("summary_lines = 5: %+v %v", cfg.UI, err)
+	}
+	for _, bad := range []string{"[ui]\nsummary_lines = -1\n", "[ui]\nsummary_lines = 11\n"} {
+		_ = os.WriteFile(p, []byte(bad), 0o600)
+		if _, err := Load(p, true); err == nil {
+			t.Errorf("want error for %q", bad)
+		}
+	}
+	// The removed two_line_rows key is rejected with a pointer to summary_lines.
+	_ = os.WriteFile(p, []byte("[ui]\ntwo_line_rows = \"never\"\n"), 0o600)
+	if _, err := Load(p, true); err == nil || !strings.Contains(err.Error(), "summary_lines") {
+		t.Fatalf("two_line_rows: %v", err)
 	}
 }
 

@@ -36,11 +36,15 @@ type PaneLister interface {
 
 // Options configures the model.
 type Options struct {
-	Store      Backend
-	First      state.Snapshot
-	Popup      bool
-	ShowBg     bool
-	TwoLine    string // auto | always | never
+	Store  Backend
+	First  state.Snapshot
+	Popup  bool
+	ShowBg bool
+	// SummaryLines is how many wrapped summary lines every session row
+	// reserves under its title (0 = one-line rows).
+	SummaryLines int
+	// Glyphs picks the switch marker: "emoji" (💻, default) or "text" (>_).
+	Glyphs     string
 	TmuxBinary string
 	// TmuxPath is the absolute tmux path used in viewer commands (the
 	// viewer's PATH may differ); resolved from TmuxBinary when empty.
@@ -61,16 +65,18 @@ const (
 	viewTmux
 )
 
-// Sort modes cycled by `s`.
+// Sort modes cycled by `s`. started (the default) is stable: rows move only
+// when a session above them ends.
 const (
-	sortStatus = iota
+	sortStarted = iota
+	sortStatus
 	sortActivity
 	sortProject
 	sortTmux
 	sortModes
 )
 
-var sortNames = []string{"status", "activity", "project", "tmux"}
+var sortNames = []string{"started", "status", "activity", "project", "tmux"}
 
 type row struct {
 	header  string // group header (not selectable) when non-empty
@@ -113,16 +119,20 @@ type Model struct {
 	toffset int
 
 	selectedKey string
-	pendingG    bool
-	frame       int
-	ticking     bool
+	// lostKey is a selected session that vanished from the snapshot; it
+	// gets the cursor back if it reappears before the next explicit move.
+	lostKey  string
+	pendingG bool
+	frame    int
+	ticking  bool
 
 	message   string
 	messageAt time.Time
 	confirm   *tmux.JumpPlan
 
 	lastClick    time.Time
-	lastClickRow int
+	lastClickRow int    // tmux view
+	lastClickKey string // sessions view: double-clicks compare sessions, not row indexes
 
 	lastVisible string
 	exitMsg     string
@@ -134,9 +144,6 @@ type Model struct {
 func New(o Options) Model {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if o.TwoLine == "" {
-		o.TwoLine = "auto"
 	}
 	if o.TmuxBinary == "" {
 		o.TmuxBinary = "tmux"
@@ -338,7 +345,7 @@ var keys = keyMap{
 	Viewer: key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "choose the viewer terminal (pin, auto, off, launch)")),
 	Follow: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "follow: the viewer follows the cursor")),
 	Filter: key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter (fuzzy: title, summary, project, branch, tmux); esc clears")),
-	Sort:   key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "cycle sort: status / activity / project / tmux")),
+	Sort:   key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "cycle sort: started / status / activity / project / tmux")),
 	Group:  key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "group by tmux session")),
 	Tmux:   key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "tmux view (all sessions, windows, panes)")),
 	Detail: key.NewBinding(key.WithKeys("d", "tab"), key.WithHelp("d/tab", "details")),
@@ -483,12 +490,13 @@ func (m Model) handleKey(k tea.KeyMsg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+// pageSize is the number of rows fully visible from the current offset.
 func (m *Model) pageSize() int {
-	n := m.listHeight() / m.rowHeight()
-	if n < 1 {
-		n = 1
+	if m.view == viewTmux {
+		return max(1, m.listHeight())
 	}
-	return n
+	start, end := m.visibleRange()
+	return max(1, end-start)
 }
 
 // selected returns the session under the cursor (sessions view).
@@ -509,6 +517,7 @@ func (m *Model) move(d int) {
 	if len(m.rows) == 0 {
 		return
 	}
+	m.lostKey = ""
 	c := clamp(m.cursor+d, 0, len(m.rows)-1)
 	// Skip group headers in the direction of travel.
 	step := 1
@@ -536,6 +545,7 @@ func (m *Model) moveTo(i int) {
 	if len(m.rows) == 0 {
 		return
 	}
+	m.lostKey = ""
 	i = clamp(i, 0, len(m.rows)-1)
 	if m.rows[i].header != "" {
 		if i == 0 {
@@ -566,8 +576,16 @@ func clamp(v, lo, hi int) int {
 }
 
 // rebuild recomputes rows from the snapshot, filter, sort and grouping,
-// keeping the selection on the same session.
+// keeping the selection on the same session and, as far as whole rows
+// allow, that session on the same screen line.
 func (m *Model) rebuild() {
+	prevLine := -1
+	if m.view == viewSessions && m.cursor >= 0 && m.cursor < len(m.rows) {
+		if start, end := m.visibleRange(); m.cursor >= start && m.cursor < end {
+			prevLine = m.linesBetween(start, m.cursor)
+		}
+	}
+	prevCursor := m.cursor
 	var ss []state.Session
 	q := strings.TrimSpace(m.filter.Value())
 	for _, s := range m.snap.Sessions {
@@ -614,46 +632,96 @@ func (m *Model) rebuild() {
 			m.rows = append(m.rows, row{session: s})
 		}
 	}
-	// Restore selection.
-	m.cursor = -1
-	for i, r := range m.rows {
-		if r.header == "" && r.session.Key == m.selectedKey && m.selectedKey != "" {
-			m.cursor = i
-			break
-		}
-	}
-	if m.cursor < 0 {
-		for i, r := range m.rows {
-			if r.header == "" {
-				m.cursor = i
-				m.selectedKey = r.session.Key
-				break
-			}
-		}
-	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
+	m.restoreSelection(prevCursor)
 	m.buildTmuxRows()
+	if prevLine >= 0 {
+		m.offset = m.offsetFor(m.cursor, prevLine)
+	}
 	m.clampScroll()
 }
 
-func sortSessions(ss []state.Session, mode int) {
-	recent := func(a, b state.Session) bool {
-		if !a.LastActivity.Equal(b.LastActivity) {
-			return a.LastActivity.After(b.LastActivity)
+// restoreSelection puts the cursor back on the selected session. If that
+// session ended (it's gone from the snapshot, not just filtered or hidden),
+// the cursor takes the row now at its old index, and the ended session is
+// remembered in case it comes back (a session file briefly unreadable).
+func (m *Model) restoreSelection(prevCursor int) {
+	rowOf := func(key string) int {
+		for i, r := range m.rows {
+			if key != "" && r.header == "" && r.session.Key == key {
+				return i
+			}
 		}
-		return a.Key < b.Key
+		return -1
 	}
+	m.cursor = -1
+	if i := rowOf(m.lostKey); i >= 0 {
+		m.cursor, m.selectedKey, m.lostKey = i, m.lostKey, ""
+	} else if i := rowOf(m.selectedKey); i >= 0 {
+		m.cursor = i
+	} else if m.selectedKey != "" && !m.inSnapshot(m.selectedKey) && prevCursor >= 0 {
+		if m.lostKey == "" {
+			m.lostKey = m.selectedKey
+		}
+		m.cursor = m.sessionRowNear(prevCursor)
+	} else {
+		m.cursor = m.sessionRowNear(0)
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+		return
+	}
+	m.selectedKey = m.rows[m.cursor].session.Key
+}
+
+func (m Model) inSnapshot(key string) bool {
+	for _, s := range m.snap.Sessions {
+		if s.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionRowNear is the session row at index i (clamped), else the nearest
+// one below, else above; -1 when there are no session rows.
+func (m Model) sessionRowNear(i int) int {
+	if len(m.rows) == 0 {
+		return -1
+	}
+	i = clamp(i, 0, len(m.rows)-1)
+	for j := i; j < len(m.rows); j++ {
+		if m.rows[j].header == "" {
+			return j
+		}
+	}
+	for j := i - 1; j >= 0; j-- {
+		if m.rows[j].header == "" {
+			return j
+		}
+	}
+	return -1
+}
+
+// sortSessions orders sessions for the list. started, project and tmux are
+// stable (ties broken by start time); status and activity move by design.
+func sortSessions(ss []state.Session, mode int) {
 	switch mode {
+	case sortStatus:
+		state.SortStatus(ss)
 	case sortActivity:
-		sort.SliceStable(ss, func(i, j int) bool { return recent(ss[i], ss[j]) })
+		sort.SliceStable(ss, func(i, j int) bool {
+			a, b := ss[i], ss[j]
+			if !a.LastActivity.Equal(b.LastActivity) {
+				return a.LastActivity.After(b.LastActivity)
+			}
+			return a.Key < b.Key
+		})
 	case sortProject:
 		sort.SliceStable(ss, func(i, j int) bool {
 			if ss[i].Project != ss[j].Project {
 				return strings.ToLower(ss[i].Project) < strings.ToLower(ss[j].Project)
 			}
-			return recent(ss[i], ss[j])
+			return state.StartedBefore(ss[i], ss[j])
 		})
 	case sortTmux:
 		sort.SliceStable(ss, func(i, j int) bool {
@@ -672,10 +740,10 @@ func sortSessions(ss []state.Session, mode int) {
 					return a.PaneIndex < b.PaneIndex
 				}
 			}
-			return recent(ss[i], ss[j])
+			return state.StartedBefore(ss[i], ss[j])
 		})
 	default:
-		state.SortDefault(ss)
+		state.SortStarted(ss)
 	}
 }
 
@@ -864,16 +932,23 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 		now := time.Now()
-		double := idx == m.lastClickRow && now.Sub(m.lastClick) < 400*time.Millisecond
-		m.lastClick, m.lastClickRow = now, idx
+		recent := now.Sub(m.lastClick) < 400*time.Millisecond
+		var double bool
 		if m.view == viewTmux {
+			double = recent && idx == m.lastClickRow
+			m.lastClick, m.lastClickRow = now, idx
 			m.tcursor = idx
 		} else {
 			if m.rows[idx].header != "" {
 				return nil
 			}
-			m.cursor = idx
-			m.selectedKey = m.rows[idx].session.Key
+			// Compare sessions: a re-sort between the clicks must not
+			// turn two clicks on different sessions into a jump.
+			k := m.rows[idx].session.Key
+			double = recent && k == m.lastClickKey
+			m.lastClick, m.lastClickKey = now, k
+			m.cursor, m.selectedKey, m.lostKey = idx, k, ""
+			m.clampScroll()
 		}
 		m.vs.moved = true
 		if double {
@@ -896,7 +971,14 @@ func (m Model) rowAt(x, y int) (int, bool) {
 		i := m.toffset + (y - top)
 		return i, i >= 0 && i < len(m.trows)
 	}
-	rh := m.rowHeight()
-	i := m.offset + (y-top)/rh
-	return i, i >= 0 && i < len(m.rows)
+	line := y - top
+	start, end := m.visibleRange()
+	for i, acc := start, 0; i < end; i++ {
+		h := m.rowLines(i)
+		if line < acc+h {
+			return i, true
+		}
+		acc += h
+	}
+	return 0, false
 }

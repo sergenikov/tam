@@ -23,6 +23,7 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 4. Opus implemented the spec; results verified independently afterwards (tests, lint, live `tam list`).
 5. User request: keep the session list visible and open the selected session in another terminal, making it the active tmux session/window/pane. Opus wrote `SPEC-viewer.md`, Fable reviewed it (`SPEC-viewer-review.md`: 4 blockers, 8 should-fix, nits).
 6. Opus folded the review into `SPEC-viewer.md` (disposition at its end) and implemented it. `Enter` is the trigger; follow mode (viewer follows the cursor) exists but is off by default, as the user was told.
+7. User requests about the list: wrap summaries for small windows, stop rows moving, mark sessions you can switch into. `SPEC-list-layout.md` written, reviewed (`SPEC-list-layout-review.md`: 1 blocker, 8 should-fix), user decisions taken (waiting sessions stay in place; marker = "Enter will switch to it"; `tam list`/`jump` use the list order; 3 summary lines), then implemented. The spec's §12 lists what changed from the draft.
 
 ## Key design decisions
 - **Discovery:** `~/.claude/sessions/<pid>.json` (written by Claude Code per process). Live iff the process exists and `procStart` equals field 22 of `/proc/<pid>/stat` (raw clock ticks, never converted to wall-clock). Otherwise start time must fall within [startedAt − 60 s, startedAt + 2 s]. Dead files are skipped, never deleted.
@@ -47,6 +48,11 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
   - Same server: `switch-client -c <tty> -t <target>`. Other server: `detach-client -t <tty> -E "env -u TMUX <tmux> -S <sock> attach-session -t <target>"`, then a 2 s check that the client arrived.
   - No viewer: `on_no_viewer` = `launch` (configured argv template, started detached, new client adopted), else in place. A stale pin never launches.
   - Follow mode is debounced (250 ms), same-server only, and compares against where tam last sent the viewer until a newer poll arrives.
+- **List layout** (`SPEC-list-layout.md`):
+  - Default order is oldest session first (`StartedAt`), also for `tam list` and `tam jump <n>`; `s` still reaches status order.
+  - Every session row is `1 + summary_lines` lines (default 3), padded, so summaries never move rows. Columns drop (branch, project, location) below 75/58/43 columns.
+  - `💻` (or `>_`; `TAM_GLYPHS`) marks sessions `Enter` would switch to, computed with the same `tmux.Decide` logic Enter uses.
+  - The store keeps a known session when its file briefly fails to parse.
 - **Go version:** dependencies need Go 1.26 (`go.mod` says `go 1.26.0`). The installed 1.22 fetches it automatically through `GOTOOLCHAIN=auto`.
 
 ## Package layout
@@ -93,6 +99,12 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
   - `tam jump --viewer auto|<tty>` switched and handed over; `run-shell`-like env without `--self` and `--popup --viewer` both exit 2 with a message.
 - Not re-measured: idle CPU with client polling (the poll is still one exec per server; only parsing grew).
 
+## List layout: verified results (2026-12-18)
+- `make build test lint`: clean. New tests in `internal/ui/layout_test.go` (wrapping, column dropping, exact row widths at 1–200 columns, view sweep, marker semantics, row stability, cursor rules, scrolling, mouse), plus store, config and glyph-detection tests.
+- `bin/tam list` on this machine: 6 sessions, oldest first by `started_at`.
+- TUI rendered at 120, 60 and 40 columns (and 60×12 with `TAM_GLYPHS=text`) on an isolated `-L tamcheck` server with `--no-summarize`: columns drop as specified, summaries wrap and cut with `…`, `💻` on the three sessions in tmux. Enter wasn't pressed (the viewer candidates there were real clients on the default server).
+- The width sweep found a pre-existing panic (detail pane at the bottom of a terminal under ~5 rows); fixed.
+
 ## Deviations from spec (details in README)
 - **pidDomain:** contains `/etc/machine-id`, not the boot id. Both are accepted and the pid namespace is compared.
 - **Real prompts:** user entries flagged `isCompactSummary` / `isVisibleInTranscriptOnly` don't count as real prompts. Self-closing injected tags are stripped.
@@ -115,6 +127,7 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 - **macOS and Windows** compile and vet but have never been run.
 - **Idle-CPU target** was set for 20 sessions; it was measured with 12.
 - **Mouse double-click** was not tried interactively.
+- **List layout on the real desktop is untested:** emoji width in Windows Terminal, reverse video across `💻`, and the marker when tam runs inside the work session (`SPEC-list-layout.md` §9.2).
 - **Branch shows `HEAD`** for repos with no commits (including this one), because tam prefers the transcript's `gitBranch`, which Claude records as `HEAD` there. A fix would fall back to `.git/HEAD` when the transcript says `HEAD`.
 
 ## Tech debt
