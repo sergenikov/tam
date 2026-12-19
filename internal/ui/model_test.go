@@ -63,7 +63,7 @@ func newTest(t *testing.T, mod func(*Options)) (Model, *fakeBackend, *[][]string
 	state.SortStarted(snap.Sessions)
 	fb := &fakeBackend{ch: make(chan state.Snapshot, 1)}
 	var execs [][]string
-	o := Options{Store: fb, First: snap, ShowBg: true, Tmux: fakeLister{snap: snap.Tmux}, SummaryLines: 3,
+	o := Options{Store: fb, First: snap, ShowBg: true, Tmux: fakeLister{snap: snap.Tmux},
 		Exec: func(argv []string) error { execs = append(execs, argv); return nil }}
 	if mod != nil {
 		mod(&o)
@@ -141,12 +141,12 @@ func TestDefaultSortAndMovement(t *testing.T) {
 
 func TestSortCycle(t *testing.T) {
 	m, _, _ := newTest(t, nil)
-	m = press(m, "s") // status
-	if got := titles(m); !reflect.DeepEqual(got, []string{"Approve Bash", "Refactor auth middleware", "Fix flaky upload test", "Nightly watch job"}) {
+	m = press(m, "s") // status, with sessions in tmux (switchable) first
+	if got := titles(m); !reflect.DeepEqual(got, []string{"Refactor auth middleware", "Approve Bash", "Fix flaky upload test", "Nightly watch job"}) {
 		t.Fatalf("status = %v", got)
 	}
 	m = press(m, "s") // activity
-	if got := titles(m); got[0] != "Approve Bash" || got[1] != "Refactor auth middleware" || got[3] != "Nightly watch job" {
+	if got := titles(m); got[0] != "Refactor auth middleware" || got[1] != "Approve Bash" || got[3] != "Nightly watch job" {
 		t.Fatalf("activity = %v", got)
 	}
 	m = press(m, "s") // project
@@ -355,11 +355,11 @@ func TestJumpOtherServerNeedsConfirm(t *testing.T) {
 
 func TestSnapshotUpdateKeepsSelection(t *testing.T) {
 	m, _, _ := newTest(t, nil)
-	m = press(m, "s", "j") // status sort: c a b d; b
+	m = press(m, "s", "j", "j") // status sort: a c b d; b
 	snap := testSnapshot()
-	snap.Sessions[1].Status = state.Waiting // b becomes waiting -> moves up
+	snap.Sessions[1].Status, snap.Sessions[1].LastActivity = state.Waiting, time.Now() // b moves above c
 	m = update(m, snapshotMsg(snap))
-	if s, _ := m.selected(); s.Key != "b" || m.cursor >= 2 {
+	if s, _ := m.selected(); s.Key != "b" || m.cursor != 1 {
 		t.Fatalf("selection lost: %q at %d", s.Key, m.cursor)
 	}
 }

@@ -22,8 +22,6 @@ type ViewerOptions struct {
 	OnNoViewer     string // launch | inplace | message ("" = launch)
 	Launch         []string
 	LaunchTimeout  time.Duration
-	Follow         bool
-	FollowDebounce time.Duration
 	IncludeControl bool
 }
 
@@ -35,16 +33,13 @@ var (
 
 // viewerState is the viewer part of the model.
 type viewerState struct {
-	mode      string // auto | off
-	pin       string
-	last      string // client last switched, handed over or adopted
-	follow    bool
-	followSeq int
-	moved     bool // an explicit cursor move happened in this update
-	sent      *sentTo
-	pending   *pendingViewer
-	gen       int
-	picker    *pickerState
+	mode    string // auto | off
+	pin     string
+	last    string // client last switched, handed over or adopted
+	sent    *sentTo
+	pending *pendingViewer
+	gen     int
+	picker  *pickerState
 }
 
 // sentTo remembers where tam last sent a viewer, until a tmux snapshot
@@ -84,7 +79,6 @@ type viewerDoneMsg struct {
 	dec     tmux.Decision
 	target  tmux.Pane
 	err     error
-	follow  bool
 	retried bool
 }
 type launchStartedMsg struct {
@@ -101,7 +95,6 @@ type adoptResultMsg struct {
 	gen  int
 	snap tmux.Snapshot
 }
-type followMsg struct{ seq int }
 type noopMsg struct{}
 
 func newViewerState(o ViewerOptions) viewerState {
@@ -109,7 +102,7 @@ func newViewerState(o ViewerOptions) viewerState {
 	if mode == "" {
 		mode = "auto"
 	}
-	return viewerState{mode: mode, pin: tmux.NormalizeClient(o.Pin), follow: o.Follow}
+	return viewerState{mode: mode, pin: tmux.NormalizeClient(o.Pin)}
 }
 
 func (m Model) own() tmux.Own {
@@ -245,7 +238,7 @@ func (m *Model) handleViewerPlan(msg viewerPlanMsg) tea.Cmd {
 	dec := msg.dec
 	switch dec.Kind {
 	case tmux.DecideSwitch, tmux.DecideHandover:
-		return m.runViewer(dec, msg.target, false, msg.retried)
+		return m.runViewer(dec, msg.target, msg.retried)
 	case tmux.DecideOwnSession:
 		m.setMessage(dec.Message + ", or press i to jump here")
 	case tmux.DecidePinMissing, tmux.DecidePinOwn:
@@ -279,16 +272,16 @@ func (m *Model) handleViewerPlan(msg viewerPlanMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) runViewer(dec tmux.Decision, target tmux.Pane, follow, retried bool) tea.Cmd {
+func (m *Model) runViewer(dec tmux.Decision, target tmux.Pane, retried bool) tea.Cmd {
 	run := m.o.Exec
 	return func() tea.Msg {
-		return viewerDoneMsg{dec: dec, target: target, err: run(dec.Plan.Argv), follow: follow, retried: retried}
+		return viewerDoneMsg{dec: dec, target: target, err: run(dec.Plan.Argv), retried: retried}
 	}
 }
 
 func (m *Model) handleViewerDone(msg viewerDoneMsg) tea.Cmd {
 	if msg.err != nil {
-		if !msg.follow && !msg.retried && tmux.IsClientMissing(msg.err) {
+		if !msg.retried && tmux.IsClientMissing(msg.err) {
 			return m.jumpViewer(msg.target, true)
 		}
 		m.setMessage("viewer: " + msg.err.Error())
@@ -305,9 +298,7 @@ func (m *Model) handleViewerDone(msg viewerDoneMsg) tea.Cmd {
 		return m.adoptTick()
 	}
 	m.vs.sent = &sentTo{client: v.Name, socket: t.Socket, pane: t.PaneID, at: time.Now()}
-	if !msg.follow {
-		m.setMessage(tmux.ShortClient(v.Name) + " → " + loc)
-	}
+	m.setMessage(tmux.ShortClient(v.Name) + " → " + loc)
 	m.refreshTmux()
 	return nil
 }
@@ -455,53 +446,12 @@ func (m *Model) handleAdoptResult(msg adoptResultMsg) tea.Cmd {
 	return nil
 }
 
-// --- follow ---
-
-// followMoved schedules a follow switch after an explicit cursor move.
-func (m *Model) followMoved() tea.Cmd {
-	if !m.vs.moved {
-		return nil
-	}
-	m.vs.moved = false
-	if !m.vs.follow || !m.viewerActive() {
-		return nil
-	}
-	m.vs.followSeq++
-	seq := m.vs.followSeq
-	d := m.o.Viewer.FollowDebounce
-	if d <= 0 {
-		d = 250 * time.Millisecond
-	}
-	return tea.Tick(d, func(time.Time) tea.Msg { return followMsg{seq: seq} })
-}
-
-// handleFollow switches the viewer to the selection after the cursor
-// rested. It uses the current snapshot, never launches, hands over or
-// retries, and skips silently when there is nothing to do.
-func (m *Model) handleFollow(msg followMsg) tea.Cmd {
-	if msg.seq != m.vs.followSeq || !m.vs.follow || !m.viewerActive() {
-		return nil
-	}
-	t, ok := m.selectedTarget(true)
-	if !ok {
-		return nil
-	}
-	dec := tmux.Decide(m.snap.Tmux, m.own(), m.selection(), t, m.tmuxPath())
-	if dec.Kind != tmux.DecideSwitch {
-		return nil
-	}
-	if sock, pane := m.viewerPane(dec.Viewer); sock == dec.Target.Socket && pane == dec.Target.PaneID {
-		return nil
-	}
-	return m.runViewer(dec, t, true, false)
-}
-
 // --- keys ---
 
-// handleViewerKey handles i, v and f. ok is false for other keys.
+// handleViewerKey handles i and v. ok is false for other keys.
 func (m *Model) handleViewerKey(key string) (tea.Cmd, bool) {
 	switch key {
-	case "i", "v", "f":
+	case "i", "v":
 	default:
 		return nil, false
 	}
@@ -516,16 +466,6 @@ func (m *Model) handleViewerKey(key string) (tea.Cmd, bool) {
 		}
 	case "v":
 		return m.openPicker(), true
-	case "f":
-		m.vs.follow = !m.vs.follow
-		switch {
-		case !m.vs.follow:
-			m.setMessage("follow off")
-		case !m.viewerActive():
-			m.setMessage("follow on (no effect while viewer mode is off)")
-		default:
-			m.setMessage("follow on: the viewer follows the cursor")
-		}
 	}
 	return nil, true
 }
@@ -567,6 +507,7 @@ func (m *Model) handlePickerKey(key string) tea.Cmd {
 		m.vs.mode = "auto"
 		m.vs.picker = nil
 		m.setMessage("viewer pinned: " + tmux.ShortClient(m.vs.pin))
+		m.rebuild() // switchable sessions sort first
 	}
 	switch key {
 	case "j", "down":
@@ -586,9 +527,11 @@ func (m *Model) handlePickerKey(key string) tea.Cmd {
 	case "a":
 		m.vs.pin, m.vs.mode, m.vs.picker = "", "auto", nil
 		m.setMessage("viewer: auto")
+		m.rebuild()
 	case "x":
 		m.vs.mode, m.vs.picker = "off", nil
 		m.setMessage("viewer mode off: Enter jumps in place (v, a turns it back on)")
+		m.rebuild()
 	case "n":
 		m.vs.picker = nil
 		if len(m.o.Viewer.Launch) == 0 {

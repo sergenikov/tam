@@ -47,7 +47,6 @@ type globals struct {
 	debugLog    string
 	popup       bool
 	viewer      string // --viewer: auto | off | <client>
-	follow      bool
 }
 
 func (g *globals) register(fs *flag.FlagSet) {
@@ -97,7 +96,6 @@ func run(args []string) int {
 	g.register(fs)
 	fs.BoolVar(&g.popup, "popup", false, "exit after a successful jump")
 	fs.StringVar(&g.viewer, "viewer", "", "viewer mode: auto, off, or a client tty to pin (e.g. /dev/pts/7)")
-	fs.BoolVar(&g.follow, "follow", false, "start with follow mode on (the viewer follows the cursor)")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
 		fs.PrintDefaults()
@@ -224,16 +222,15 @@ func runTUI(g *globals) int {
 	go a.store.Run(ctx)
 
 	m := ui.New(ui.Options{
-		Store:        a.store,
-		First:        first,
-		Popup:        g.popup,
-		ShowBg:       a.cfg.ShowBg,
-		SummaryLines: a.cfg.UI.SummaryLines,
-		Glyphs:       glyphMode(os.Getenv, a.logger),
-		TmuxBinary:   a.cfg.Tmux.Binary,
-		Tmux:         tmux.NewClient(a.cfg.Tmux.Binary),
-		Viewer:       viewerOptions(a.cfg.Viewer, g),
-		Logger:       a.logger,
+		Store:      a.store,
+		First:      first,
+		Popup:      g.popup,
+		ShowBg:     a.cfg.ShowBg,
+		Glyphs:     glyphMode(os.Getenv, a.logger),
+		TmuxBinary: a.cfg.Tmux.Binary,
+		Tmux:       tmux.NewClient(a.cfg.Tmux.Binary),
+		Viewer:     viewerOptions(a.cfg.Viewer, g),
+		Logger:     a.logger,
 	})
 	// 15 fps is plenty for a status list; the default 60 fps renderer ticker
 	// was a measurable share of idle CPU.
@@ -280,15 +277,13 @@ func glyphMode(getenv func(string) string, logger *slog.Logger) string {
 	return "emoji"
 }
 
-// viewerOptions merges the [viewer] config with --viewer and --follow.
+// viewerOptions merges the [viewer] config with --viewer.
 func viewerOptions(c config.Viewer, g *globals) ui.ViewerOptions {
 	o := ui.ViewerOptions{
 		Mode:           c.Mode,
 		OnNoViewer:     c.OnNoViewer,
 		Launch:         c.Launch,
 		LaunchTimeout:  c.LaunchTimeout.Duration,
-		Follow:         c.Follow || g.follow,
-		FollowDebounce: c.FollowDebounce.Duration,
 		IncludeControl: c.IncludeControlClients,
 	}
 	switch g.viewer {

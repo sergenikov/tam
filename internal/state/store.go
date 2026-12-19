@@ -928,6 +928,7 @@ func (s *Store) snapshot() Snapshot {
 		snap.Sessions = append(snap.Sessions, s.view(x))
 	}
 	SortStarted(snap.Sessions)
+	SortTmuxFirst(snap.Sessions)
 	return snap
 }
 

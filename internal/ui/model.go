@@ -40,9 +40,6 @@ type Options struct {
 	First  state.Snapshot
 	Popup  bool
 	ShowBg bool
-	// SummaryLines is how many wrapped summary lines every session row
-	// reserves under its title (0 = one-line rows).
-	SummaryLines int
 	// Glyphs picks the switch marker: "emoji" (💻, default) or "text" (>_).
 	Glyphs     string
 	TmuxBinary string
@@ -266,8 +263,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.handleAdoptTick(msg))
 	case adoptResultMsg:
 		cmds = append(cmds, m.handleAdoptResult(msg))
-	case followMsg:
-		cmds = append(cmds, m.handleFollow(msg))
 	case jumpDoneMsg:
 		if msg.err != nil {
 			m.setMessage("jump failed: " + msg.err.Error())
@@ -279,11 +274,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.MouseMsg:
 		cmds = append(cmds, m.handleMouse(msg))
-		cmds = append(cmds, m.followMoved())
 	case tea.KeyMsg:
 		model, cmd := m.handleKey(msg)
 		m = model
-		cmds = append(cmds, cmd, m.followMoved())
+		cmds = append(cmds, cmd)
 	}
 	m.syncVisible()
 	if !m.ticking && m.needsSpinner() {
@@ -332,7 +326,7 @@ func (m *Model) syncVisible() {
 
 // keyMap holds the bindings; help text is generated from it.
 type keyMap struct {
-	Up, Down, Top, Bottom, Jump, Here, Viewer, Follow, Filter, Sort, Group, Tmux, Detail, Resum, Bg, Help, Quit, Mouse key.Binding
+	Up, Down, Top, Bottom, Jump, Here, Viewer, Filter, Sort, Group, Tmux, Detail, Resum, Bg, Help, Quit, Mouse key.Binding
 }
 
 var keys = keyMap{
@@ -343,7 +337,6 @@ var keys = keyMap{
 	Jump:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "show the session's tmux pane in the viewer terminal (else jump here)")),
 	Here:   key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "jump here, in tam's own terminal")),
 	Viewer: key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "choose the viewer terminal (pin, auto, off, launch)")),
-	Follow: key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "follow: the viewer follows the cursor")),
 	Filter: key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter (fuzzy: title, summary, project, branch, tmux); esc clears")),
 	Sort:   key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "cycle sort: started / status / activity / project / tmux")),
 	Group:  key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "group by tmux session")),
@@ -357,7 +350,7 @@ var keys = keyMap{
 }
 
 func (k keyMap) all() []key.Binding {
-	return []key.Binding{k.Up, k.Down, k.Top, k.Bottom, k.Jump, k.Here, k.Viewer, k.Follow, k.Filter, k.Sort, k.Group, k.Tmux, k.Detail, k.Resum, k.Bg, k.Help, k.Quit, k.Mouse}
+	return []key.Binding{k.Up, k.Down, k.Top, k.Bottom, k.Jump, k.Here, k.Viewer, k.Filter, k.Sort, k.Group, k.Tmux, k.Detail, k.Resum, k.Bg, k.Help, k.Quit, k.Mouse}
 }
 
 func (m Model) handleKey(k tea.KeyMsg) (Model, tea.Cmd) {
@@ -508,7 +501,6 @@ func (m Model) selected() (state.Session, bool) {
 }
 
 func (m *Model) move(d int) {
-	m.vs.moved = true
 	if m.view == viewTmux {
 		m.tcursor = clamp(m.tcursor+d, 0, len(m.trows)-1)
 		m.clampScroll()
@@ -536,7 +528,6 @@ func (m *Model) move(d int) {
 }
 
 func (m *Model) moveTo(i int) {
-	m.vs.moved = true
 	if m.view == viewTmux {
 		m.tcursor = clamp(i, 0, len(m.trows)-1)
 		m.clampScroll()
@@ -598,6 +589,9 @@ func (m *Model) rebuild() {
 		ss = append(ss, s)
 	}
 	sortSessions(ss, m.sortMode)
+	// Sessions Enter can switch to come first, in the chosen order.
+	sw := m.switchable()
+	sort.SliceStable(ss, func(i, j int) bool { return sw(ss[i]) && !sw(ss[j]) })
 	m.rows = m.rows[:0]
 	if m.group {
 		groups := map[string][]state.Session{}
@@ -950,10 +944,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			m.cursor, m.selectedKey, m.lostKey = idx, k, ""
 			m.clampScroll()
 		}
-		m.vs.moved = true
 		if double {
 			m.lastClick = time.Time{}
-			m.vs.moved = false
 			return m.jumpPrimary()
 		}
 	}

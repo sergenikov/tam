@@ -41,10 +41,10 @@ func TestResolve(t *testing.T) {
 func TestViewerOptions(t *testing.T) {
 	c := config.Default().Viewer
 	o := viewerOptions(c, &globals{})
-	if o.Mode != "auto" || o.Pin != "" || o.Follow || o.OnNoViewer != "launch" {
+	if o.Mode != "auto" || o.Pin != "" || o.OnNoViewer != "launch" {
 		t.Fatalf("defaults: %+v", o)
 	}
-	if o := viewerOptions(c, &globals{viewer: "off", follow: true}); o.Mode != "off" || !o.Follow {
+	if o := viewerOptions(c, &globals{viewer: "off"}); o.Mode != "off" {
 		t.Fatalf("off: %+v", o)
 	}
 	if o := viewerOptions(c, &globals{viewer: "pts/7"}); o.Mode != "auto" || o.Pin != "pts/7" {

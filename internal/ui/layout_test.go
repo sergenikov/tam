@@ -34,52 +34,15 @@ func bodyLines(m Model) []string {
 	return lines[1 : len(lines)-1]
 }
 
-func TestWrapSummary(t *testing.T) {
-	for _, c := range []struct {
-		w, lines int
-		cut      bool
-	}{{35, 3, true}, {55, 3, false}, {75, 2, false}, {115, 2, false}} {
-		got := wrapSummary(longSummary, c.w, 3)
-		if len(got) != 3 {
-			t.Fatalf("w=%d: %d lines", c.w, len(got))
-		}
-		n := 0
-		for _, l := range got {
-			if ansi.StringWidth(l) > c.w {
-				t.Errorf("w=%d: line too wide: %q", c.w, l)
-			}
-			if l != "" {
-				n++
-			}
-		}
-		if n != c.lines || strings.HasSuffix(got[n-1], "…") != c.cut {
-			t.Errorf("w=%d: %q", c.w, got)
-		}
-	}
-	if got := wrapSummary("", 30, 3); !reflect.DeepEqual(got, []string{"…", "", ""}) {
-		t.Errorf("empty: %q", got)
-	}
-	if got := wrapSummary("a\n\n  b\tc", 30, 2); !reflect.DeepEqual(got, []string{"a b c", ""}) {
-		t.Errorf("whitespace: %q", got)
-	}
-	long := strings.Repeat("x", 50)
-	if got := wrapSummary("see "+long, 20, 3); got[0] != "see" || got[1] != strings.Repeat("x", 20) || got[2] != strings.Repeat("x", 19)+"…" {
-		t.Errorf("hard break: %q", got)
-	}
-	if got := wrapSummary(longSummary, 1, 2); len(got) != 2 || ansi.StringWidth(got[1]) > 1 {
-		t.Errorf("w=1: %q", got)
-	}
-}
-
 func TestColumnDropping(t *testing.T) {
 	m, _, _ := newTest(t, nil)
 	for _, c := range []struct {
 		w, titleW            int
 		project, branch, loc bool
 	}{
-		{120, 65, true, true, true}, {75, 20, true, true, true}, {74, 36, true, false, true},
-		{60, 22, true, false, true}, {58, 20, true, false, true}, {57, 34, false, false, true},
-		{50, 27, false, false, true}, {43, 20, false, false, true}, {42, 32, false, false, false}, {40, 30, false, false, false},
+		{120, 65, true, true, true}, {75, 20, true, true, true}, {74, 32, true, true, false},
+		{62, 20, true, true, false}, {61, 36, true, false, false}, {45, 20, true, false, false},
+		{44, 34, false, false, false}, {40, 30, false, false, false},
 	} {
 		l := m.layout(c.w)
 		if l.titleW != c.titleW || l.project != c.project || l.branch != c.branch || l.loc != c.loc {
@@ -92,10 +55,10 @@ func TestColumnDropping(t *testing.T) {
 		want []string
 		not  []string
 	}{
-		{120, []string{"api-gateway", "feat/auth", "▸main:2.1", "3m"}, nil},
-		{60, []string{"api-gateway", "▸main:2.1", "3m"}, []string{"feat/auth"}},
-		{50, []string{"▸main:2.1", "3m"}, []string{"api-gateway"}},
-		{40, []string{"Refactor auth middleware", "3m"}, []string{"main:2.1"}},
+		{120, []string{"api-gateway", "feat/auth", "Refactor auth middleware", "▸main:2.1", "3m"}, nil},
+		{70, []string{"api-gateway", "feat/auth", "Refactor auth middleware", "3m"}, []string{"main:2.1"}},
+		{50, []string{"api-gateway", "Refactor auth middleware", "3m"}, []string{"feat/auth"}},
+		{40, []string{"Refactor auth middleware", "3m"}, []string{"api-gateway"}},
 	} {
 		l1 := ansi.Strip(m.renderRow(a, m.layout(c.w), true, true, false)[0])
 		for _, s := range c.want {
@@ -106,6 +69,12 @@ func TestColumnDropping(t *testing.T) {
 		for _, s := range c.not {
 			if strings.Contains(l1, s) {
 				t.Errorf("w=%d: unexpected %q in %q", c.w, s, l1)
+			}
+		}
+		// Folder, then branch, then the short description.
+		for i := 1; i < len(c.want)-1; i++ {
+			if strings.Index(l1, c.want[i-1]) > strings.Index(l1, c.want[i]) {
+				t.Errorf("w=%d: %q after %q in %q", c.w, c.want[i-1], c.want[i], l1)
 			}
 		}
 	}
@@ -124,7 +93,7 @@ func TestRenderRowWidths(t *testing.T) {
 			for _, s := range ss {
 				for _, sel := range []bool{false, true} {
 					lines := m.renderRow(s, l, s.Tmux != nil, true, sel)
-					if len(lines) != 4 {
+					if len(lines) != 2 || strings.TrimSpace(lines[1]) != "" {
 						t.Fatalf("%s w=%d %s: %d lines", glyphs, w, s.Key, len(lines))
 					}
 					for i, line := range lines {
@@ -139,17 +108,13 @@ func TestRenderRowWidths(t *testing.T) {
 				}
 			}
 		}
-		// Badges: at 60 columns they'd leave the title unreadable, so they
-		// lead the summary instead; at 120 they stay on line 1.
-		lines := m.renderRow(badged, m.layout(60), false, false, false)
-		if l1 := ansi.Strip(lines[0]); !strings.Contains(l1, "Nightly watch job") || strings.Contains(l1, "[bg") {
-			t.Errorf("60: line 1 %q", l1)
-		}
-		if l2 := ansi.Strip(lines[1]); !strings.HasPrefix(strings.TrimSpace(l2), "[bg,sdk,no-transcript,no-summary] ⚠ Rewriting") {
-			t.Errorf("60: summary %q", l2)
+		// Badges: left out at 60 columns, where they'd leave the title
+		// unreadable; after the title at 120.
+		if l1 := ansi.Strip(m.renderRow(badged, m.layout(60), false, false, false)[0]); !strings.Contains(l1, "Nightly watch job") || strings.Contains(l1, "[bg") {
+			t.Errorf("60: %q", l1)
 		}
 		if l1 := ansi.Strip(m.renderRow(badged, m.layout(120), false, false, false)[0]); !strings.Contains(l1, "Nightly watch job") || !strings.Contains(l1, "[bg,sdk,no-transcript,no-summary] ⚠") {
-			t.Errorf("120: line 1 %q", l1)
+			t.Errorf("120: %q", l1)
 		}
 	}
 }
@@ -175,24 +140,15 @@ func TestViewSizes(t *testing.T) {
 			}
 		}
 	}
-	// The summary sits under the title at every width, cut at 3 lines.
+	// One line per session and a blank line after it; no summary.
 	for _, w := range []int{40, 60, 80, 120} {
 		m, _, _ := newTest(t, nil)
 		m = update(m, tea.WindowSizeMsg{Width: w, Height: 30})
 		body := bodyLines(m)
-		if !strings.Contains(body[0], "Refactor auth") || !strings.Contains(body[1], "Rewriting token validation.") || strings.TrimSpace(body[2]) != "" {
+		if !strings.Contains(body[0], "Refactor auth") || strings.TrimSpace(body[1]) != "" || !strings.Contains(body[2], "Fix flaky") ||
+			strings.Contains(strings.Join(body, "\n"), "Rewriting token") {
 			t.Fatalf("w=%d:\n%s", w, strings.Join(body, "\n"))
 		}
-	}
-	// summary_lines = 0: one-line rows, summary column from 90 columns.
-	m, _, _ := newTest(t, func(o *Options) { o.SummaryLines = 0 })
-	body := bodyLines(m)
-	if !strings.Contains(body[0], "Rewriting token") || !strings.Contains(body[1], "Fix flaky") {
-		t.Fatalf("one-line rows:\n%s", strings.Join(body, "\n"))
-	}
-	m = update(m, tea.WindowSizeMsg{Width: 80, Height: 30})
-	if body := bodyLines(m); strings.Contains(body[0], "Rewriting") {
-		t.Fatalf("no summary column below 90: %q", body[0])
 	}
 }
 
@@ -200,15 +156,15 @@ func TestSwitchMarker(t *testing.T) {
 	for glyphs, marker := range map[string]string{"emoji": "💻", "text": ">_", "": "💻"} {
 		m, _, _ := newTest(t, func(o *Options) { o.Glyphs = glyphs })
 		body := bodyLines(m)
-		// a (tmux) is row 0, b (no tmux) row 1; rows are 4 lines.
+		// a (tmux) is row 0, b (no tmux) row 1; rows are 2 lines.
 		if got := ansi.Cut(body[0], 2, 4); got != marker {
 			t.Errorf("%q: marker %q in %q", glyphs, got, body[0])
 		}
-		if got := ansi.Cut(body[4], 2, 4); got != "  " {
+		if got := ansi.Cut(body[2], 2, 4); got != "  " {
 			t.Errorf("%q: non-switchable marker cell %q", glyphs, got)
 		}
-		if ansi.Cut(body[0], 5, 13) != "Refactor" || ansi.Cut(body[4], 5, 13) != "Fix flak" {
-			t.Errorf("%q: titles not aligned:\n%s\n%s", glyphs, body[0], body[4])
+		if ansi.Cut(body[0], 5, 16) != "api-gateway" || ansi.Cut(body[2], 5, 10) != "mv-ui" {
+			t.Errorf("%q: projects not aligned:\n%s\n%s", glyphs, body[0], body[2])
 		}
 	}
 }
@@ -259,10 +215,10 @@ func TestSwitchMarkerFollowsEnter(t *testing.T) {
 			t.Errorf("%s: marked %q, want %q", c.name, got, c.want)
 		}
 	}
-	// The rendered row carries it.
-	m, _ := newViewerTest(t, ownMain(), func(o *Options) { o.SummaryLines = 0 })
+	// The rendered row carries it, and switchable sessions come first.
+	m, _ := newViewerTest(t, ownMain(), nil)
 	body := bodyLines(m)
-	if !strings.Contains(body[0], "Auth") || ansi.Cut(body[0], 2, 4) != "  " || !strings.Contains(body[1], "Elsewhere") || ansi.Cut(body[1], 2, 4) != "💻" {
+	if !strings.Contains(body[0], "Elsewhere") || ansi.Cut(body[0], 2, 4) != "💻" || !strings.Contains(body[2], "Auth") || ansi.Cut(body[2], 2, 4) != "  " {
 		t.Fatalf("render:\n%s", strings.Join(body, "\n"))
 	}
 	// A handover in progress refuses; a launch in progress takes the target.
@@ -282,14 +238,14 @@ func TestSwitchMarkerFollowsEnter(t *testing.T) {
 // leave the cursor where it is; a new session goes to the bottom.
 func TestRowsStayPut(t *testing.T) {
 	m, _, _ := newTest(t, nil)
-	m = update(m, tea.WindowSizeMsg{Width: 80, Height: 14}) // 12 list lines: 3 rows of 4
-	m = press(m, "j")                                       // b
+	m = update(m, tea.WindowSizeMsg{Width: 80, Height: 8}) // 6 list lines: 3 rows of 2
+	m = press(m, "j")                                      // b
 	order := titles(m)
 	where := map[string]int{}
 	for _, k := range []string{"a", "b", "c", "d"} {
 		where[k] = screenLine(m, k)
 	}
-	if where["c"] != 8 || where["d"] != -1 {
+	if where["c"] != 4 || where["d"] != -1 {
 		t.Fatalf("setup: %v", where)
 	}
 	projects := map[string]string{"a": "api-gateway", "b": "mv-ui", "c": "infra"}
@@ -413,23 +369,24 @@ func manySnapshot(n int) state.Snapshot {
 func TestScreenLineKeptInDynamicSort(t *testing.T) {
 	m, _, _ := newTest(t, nil)
 	m = update(m, snapshotMsg(manySnapshot(10)))
-	m = update(m, tea.WindowSizeMsg{Width: 80, Height: 22}) // 20 list lines: 5 rows
-	m = press(m, "s")                                       // status: s0..s9 by activity
-	m = press(m, "g", "g", "j", "j", "j", "j", "j")         // s5, on the last visible line
-	if s, _ := m.selected(); s.Key != "s5" {
+	m = update(m, tea.WindowSizeMsg{Width: 80, Height: 12}) // 10 list lines: 5 rows
+	// status: in tmux first (s0 s1 s2 s4 s5 s6 s8 s9), then s3 s7; each by activity
+	m = press(m, "s")
+	m = press(m, "g", "g", "j", "j", "j", "j", "j") // s6, on the last visible line
+	if s, _ := m.selected(); s.Key != "s6" {
 		t.Fatalf("setup: %q", s.Key)
 	}
-	line := screenLine(m, "s5")
-	if line != 16 || m.offset != 1 {
+	line := screenLine(m, "s6")
+	if line != 8 || m.offset != 1 {
 		t.Fatalf("setup: line %d offset %d", line, m.offset)
 	}
 	snap := manySnapshot(10)
-	snap.Sessions[5].LastActivity = snap.Sessions[7].LastActivity.Add(-time.Second) // s5 drops to index 7
+	snap.Sessions[6].LastActivity = snap.Sessions[9].LastActivity.Add(-time.Second) // s6 drops to index 7
 	m = update(m, snapshotMsg(snap))
-	if s, _ := m.selected(); s.Key != "s5" || m.cursor != 7 {
+	if s, _ := m.selected(); s.Key != "s6" || m.cursor != 7 {
 		t.Fatalf("moved: %q at %d", s.Key, m.cursor)
 	}
-	if got := screenLine(m, "s5"); got != line {
+	if got := screenLine(m, "s6"); got != line {
 		t.Fatalf("screen line %d → %d (offset %d)", line, got, m.offset)
 	}
 }
@@ -468,7 +425,7 @@ func TestScrollingWithHeaders(t *testing.T) {
 	for m.cursor > 0 && m.rows[m.cursor-1].header == "" {
 		m = press(m, "k")
 	}
-	if m.offset != m.cursor-1 {
+	if m.offset > m.cursor-1 {
 		t.Fatalf("header above cursor %d hidden (offset %d)", m.cursor, m.offset)
 	}
 	// pgdown moves by the number of rows fully visible.
@@ -488,15 +445,15 @@ func click(m Model, x, y int) Model {
 
 func TestMouseRows(t *testing.T) {
 	selected := func(m Model) string { s, _ := m.selected(); return s.Key }
-	m, _, _ := newTest(t, nil) // 120x30; rows a, b, c, d of 4 lines from y=1
-	if m = click(m, 10, 7); selected(m) != "b" {
-		t.Fatalf("second summary line of row 2: %q", selected(m))
+	m, _, _ := newTest(t, nil) // 120x30; rows a, b, c, d of 2 lines from y=1
+	if m = click(m, 10, 4); selected(m) != "b" {
+		t.Fatalf("blank line under row 2: %q", selected(m))
 	}
 	if m = click(m, 10, 20); selected(m) != "b" {
 		t.Fatalf("below the last row: %q", selected(m))
 	}
 	// offset > 0
-	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 12})
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 6})
 	m = press(m, "G")
 	if m.offset != 2 {
 		t.Fatalf("offset %d", m.offset)
@@ -513,7 +470,7 @@ func TestMouseRows(t *testing.T) {
 	if m = click(m, 10, 3); selected(m) != "a" {
 		t.Fatalf("grouped click: %q", selected(m))
 	}
-	if m = click(m, 10, 7); selected(m) != "b" {
+	if m = click(m, 10, 5); selected(m) != "b" {
 		t.Fatalf("grouped click 2: %q", selected(m))
 	}
 	// detail pane at the bottom: rows below the list height don't count.
@@ -522,7 +479,7 @@ func TestMouseRows(t *testing.T) {
 	if _, lh := m.listSize(); lh != 16 {
 		t.Fatalf("list height %d", lh)
 	}
-	if m = click(m, 10, 5); selected(m) != "b" {
+	if m = click(m, 10, 3); selected(m) != "b" {
 		t.Fatalf("detail bottom: %q", selected(m))
 	}
 	if m = click(m, 10, 17); selected(m) != "b" {
@@ -535,23 +492,25 @@ func TestMouseRows(t *testing.T) {
 	if m = click(m, 100, 5); selected(m) != "a" {
 		t.Fatalf("detail right: %q", selected(m))
 	}
-	if m = click(m, 10, 5); selected(m) != "b" {
+	if m = click(m, 10, 3); selected(m) != "b" {
 		t.Fatalf("list left of detail: %q", selected(m))
 	}
 }
 
 func TestDoubleClickComparesSessions(t *testing.T) {
-	press1 := tea.MouseMsg{X: 10, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
+	press1 := tea.MouseMsg{X: 10, Y: 3, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress}
 	m, _, _ := newTest(t, nil)
-	m = press(m, "s") // status: c, a, b, d
+	m = press(m, "s") // status, in tmux first: a, then c, b, d; the click is on c
 	if cmd := m.handleMouse(press1); cmd != nil {
 		t.Fatal("single click jumped")
 	}
 	// A re-sort puts another session under the pointer before the second click.
 	snap := testSnapshot()
-	snap.Sessions[2].Status = state.Idle // c drops; a is first
+	// b joins tmux and starts waiting: b, a, c, d puts a under the pointer.
+	snap.Sessions[1].Status = state.Waiting
+	snap.Sessions[1].Tmux = &state.TmuxLoc{Socket: sock, SessionName: "w", SessionID: "$9", WindowID: "@9", PaneID: "%99"}
 	m = update(m, snapshotMsg(snap))
-	if m.rows[0].session.Key != "a" {
+	if m.rows[1].session.Key != "a" {
 		t.Fatalf("setup: %v", titles(m))
 	}
 	if cmd := m.handleMouse(press1); cmd != nil {

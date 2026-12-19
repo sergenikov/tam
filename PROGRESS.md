@@ -24,6 +24,7 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 5. User request: keep the session list visible and open the selected session in another terminal, making it the active tmux session/window/pane. Opus wrote `SPEC-viewer.md`, Fable reviewed it (`SPEC-viewer-review.md`: 4 blockers, 8 should-fix, nits).
 6. Opus folded the review into `SPEC-viewer.md` (disposition at its end) and implemented it. `Enter` is the trigger; follow mode (viewer follows the cursor) exists but is off by default, as the user was told.
 7. User requests about the list: wrap summaries for small windows, stop rows moving, mark sessions you can switch into. `SPEC-list-layout.md` written, reviewed (`SPEC-list-layout-review.md`: 1 blocker, 8 should-fix), user decisions taken (waiting sessions stay in place; marker = "Enter will switch to it"; `tam list`/`jump` use the list order; 3 summary lines), then implemented. The spec's §12 lists what changed from the draft.
+8. Follow-up from using it (`SPEC-list-layout.md` §13): switchable sessions sort first; rows are folder, branch, short description with a blank line between them, and the summary moved to the detail pane only; follow mode removed so only `Enter` (or `i`, double-click) switches.
 
 ## Key design decisions
 - **Discovery:** `~/.claude/sessions/<pid>.json` (written by Claude Code per process). Live iff the process exists and `procStart` equals field 22 of `/proc/<pid>/stat` (raw clock ticks, never converted to wall-clock). Otherwise start time must fall within [startedAt − 60 s, startedAt + 2 s]. Dead files are skipped, never deleted.
@@ -47,10 +48,10 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
   - Targets are qualified (`$S:@W.%P`) so a window linked into several sessions (grouped sessions) never lands in tam's session.
   - Same server: `switch-client -c <tty> -t <target>`. Other server: `detach-client -t <tty> -E "env -u TMUX <tmux> -S <sock> attach-session -t <target>"`, then a 2 s check that the client arrived.
   - No viewer: `on_no_viewer` = `launch` (configured argv template, started detached, new client adopted), else in place. A stale pin never launches.
-  - Follow mode is debounced (250 ms), same-server only, and compares against where tam last sent the viewer until a newer poll arrives.
+  - Follow mode was removed (step 8): moving the cursor never switches.
 - **List layout** (`SPEC-list-layout.md`):
-  - Default order is oldest session first (`StartedAt`), also for `tam list` and `tam jump <n>`; `s` still reaches status order.
-  - Every session row is `1 + summary_lines` lines (default 3), padded, so summaries never move rows. Columns drop (branch, project, location) below 75/58/43 columns.
+  - Switchable sessions first, then oldest session first (`StartedAt`); `tam list` and `tam jump <n>` use "in tmux first" then the same order; `s` still reaches status order (switchable first there too).
+  - Every session row is one line (glyph, marker, folder, branch, title, location, age) plus a blank line; the summary is only in the detail pane. Columns drop (location, branch, folder) below 75/62/45 columns.
   - `💻` (or `>_`; `TAM_GLYPHS`) marks sessions `Enter` would switch to, computed with the same `tmux.Decide` logic Enter uses.
   - The store keeps a known session when its file briefly fails to parse.
 - **Go version:** dependencies need Go 1.26 (`go.mod` says `go 1.26.0`). The installed 1.22 fetches it automatically through `GOTOOLCHAIN=auto`.
@@ -63,8 +64,8 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 - `internal/git`: branch from `.git/HEAD`, searching parent directories.
 - `internal/summarize`: input building, `claude -p` runner, scheduler, worker pool, cache.
 - `internal/state`: a single store goroutine that merges the sources and sends snapshots to the UI.
-- `internal/ui`: Bubble Tea model and views; `viewer.go` holds viewer state, picker, follow, launch/adoption and handover checks.
-- `internal/config`: TOML config (`[summarizer] enabled, claude_binary, model, max_concurrency, timeout`; `[viewer] mode, on_no_viewer, launch, launch_timeout, follow, follow_debounce, include_control_clients`).
+- `internal/ui`: Bubble Tea model and views; `viewer.go` holds viewer state, picker, launch/adoption and handover checks.
+- `internal/config`: TOML config (`[summarizer] enabled, claude_binary, model, max_concurrency, timeout`; `[viewer] mode, on_no_viewer, launch, launch_timeout, include_control_clients`).
 - `internal/textutil`: strips control and escape characters from external text.
 
 ## Verified results (2026-12-18)

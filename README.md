@@ -6,27 +6,19 @@ tam only observes. It never creates, renames or kills tmux sessions or Claude pr
 
 ```
 tam · 3 sessions · 1 waiting · 1 working · 1 idle · sort: started · summaries: on · viewer: pts/7 → main:2.1
-⠋ 💻 Refactor auth middleware                                          api-gateway    feat/auth        ▸main:2.1      3m
-     Rewriting token validation to use the new JWKS cache, then running the gateway integration tests against the
-     staging identity provider.
+⠋ 💻 api-gateway    feat/auth        Refactor auth middleware                                          ▸main:2.1      3m
 
-◐ 💻 Waiting: approve Bash                                             infra          main             ops:0.0       12s
-     Running the migration dry-run; waiting for approval to execute the Bash command.
+◐ 💻 infra          main             Waiting: approve Bash                                             ops:0.0       12s
 
-
-○    Fix flaky upload test                                             mv-ui          fix/upload       —              1h
-     Added retries around the upload mock and re-ran the suite.
-
-
+○    mv-ui          fix/upload       Fix flaky upload test                                             —              1h
 ```
 
-In a narrow window (here 60 columns) the branch column goes first, then project, then the tmux location, and summaries wrap:
+Each row is the folder, git branch and a short description; `d` shows the longer summary. In a narrow window (here 60 columns) the tmux location column goes first, then branch, then folder:
 
 ```
-⠋ 💻 Refactor auth middlew… api-gateway    ▸main:2.1      3m
-     Rewriting token validation to use the new JWKS cache,
-     then running the gateway integration tests against the
-     staging identity provider.
+⠋ 💻 api-gateway    Refactor auth middleware              3m
+
+◐ 💻 infra          Waiting: approve Bash                12s
 ```
 
 ## Install
@@ -48,7 +40,6 @@ tam                       start the TUI
 tam --popup               TUI that exits after a jump (for tmux display-popup)
 tam --viewer auto|off|<tty>
                           TUI with viewer mode on (default), off, or pinned to one client
-tam --follow              TUI with follow mode on
 tam list [--json]         print sessions (cached summaries only; no model calls)
 tam list --summarize      also summarize sessions whose activity changed (runs claude -p)
 tam jump <id|prefix|n>    jump to a session by session-id prefix or list index (in place)
@@ -78,7 +69,6 @@ The header shows which client tam drives, e.g. `viewer: pts/7 → 0:2.1`; the se
 - **tam in your work session:** if another terminal shows tam's session, the header says `viewer: none (1 other client shares tam's session)`; `Enter` on a session in tam's own tmux session says `target is in tam's tmux session "0" — run tam outside it…`. `i` still jumps in place.
 - **No viewer attached:** `on_no_viewer` decides: `launch` (default) runs your `[viewer] launch` command to open a terminal at the session and adopts it as the viewer; with no `launch` set it jumps in place as before. `inplace` always jumps in place, `message` only says so.
 - **Session on another tmux server:** the viewer is moved there with `detach-client -E` (no confirmation; your own terminal is untouched). The old server keeps running; detaching that viewer later returns to whatever started tmux in it (a shell prompt, or the terminal closes if tmux was its command).
-- **Follow mode** (`f`, `--follow` or `follow = true`; off by default): the viewer follows the cursor once it rests for `follow_debounce`. It never opens terminals or moves the viewer between servers. Every switch changes the target session's current window for all its clients and unzooms a zoomed window, which is why it's off by default.
 - **Grouped sessions** (`tmux new -t 0 -s view`) work: targets name the session explicitly, so tmux never picks tam's session for a window linked into several.
 - **Popups:** `tam --popup` always jumps in place (it exists to switch the client that opened it). A viewer that has a popup open is still switched; the popup stays on top.
 
@@ -123,7 +113,6 @@ With `--popup`, tam exits after a successful jump, so the popup closes.
 | `Enter` | show the session's pane in the viewer terminal (in place if viewer mode is off or no viewer, see above) |
 | `i` | jump in place: switch tam's own terminal (the pre-viewer behaviour) |
 | `v` | viewer picker: `j/k` move (the highlighted terminal flashes `tam: viewer candidate N`), `enter`/`1`–`9` pin, `a` auto, `x` off, `n` open a new terminal, `esc` close |
-| `f` | follow mode on/off |
 | `/` | filter (fuzzy over title, summary, project, branch, tmux location); `esc` clears |
 | `s` | cycle sort: started (default) / status / activity / project / tmux |
 | `o` | group by tmux session |
@@ -134,14 +123,14 @@ With `--popup`, tam exits after a successful jump, so the popup closes.
 | `?` | help |
 | `q`, `ctrl+c` | quit |
 
-Mouse: click selects (any line of a row), double-click jumps, wheel scrolls. Glyphs: `●` working (animated), `◐` waiting for input, `○` idle. Badges: `[bg]`, `[sdk]`, `[no-summary]`, `⚠` (summary error; details in the detail pane); in a narrow window they move to the start of the summary.
+Mouse: click selects, double-click jumps, wheel scrolls. Moving the selection never switches anything: only `Enter`, `i` or a double-click do. Glyphs: `●` working (animated), `◐` waiting for input, `○` idle. Badges: `[bg]`, `[sdk]`, `[no-summary]`, `⚠` (summary error; details in the detail pane); in a narrow window they're left out.
 
 ### The session list
 
-- **Order:** oldest session first (by when its Claude process started), so rows stay where they are: status changes, activity and new summaries never move a row, new sessions appear at the bottom, and a row only moves up when a session above it ends. Waiting sessions stay in place too; they're highlighted and counted in the header. `s` switches to `status` order (waiting first, then most recent activity) and the other orders; in every order the cursor stays on its session. `tam list` and `tam jump <n>` use the same order, so `tam jump 2` is row 2 of the list (with background sessions shown, no filter and no grouping).
-- **Summaries** wrap under the title, up to `summary_lines` lines (default 3), the last cut with `…` when longer; `d` shows the whole summary. Every row reserves all its summary lines, so a summary changing length never moves the rows below it, at the cost of blank lines under short summaries.
-- **Switch marker:** `💻` before the title means `Enter` will take you to that session from where tam runs: with a viewer, the viewer can be switched (or moved to the session's server); with no viewer, `on_no_viewer` opens a terminal or jumps in place; in a popup or with viewer mode off, any session in tmux. Sessions `Enter` would refuse (in tam's own tmux session, a pinned viewer that's gone, `on_no_viewer = "message"` with no viewer) and sessions outside tmux have no marker. tam picks `>_` instead of `💻` when `TERM` is a console (`linux`, `vt…`, `dumb`) or the locale isn't UTF-8. If your terminal draws `💻` one cell wide (that row's columns shift left by one), set `TAM_GLYPHS=text`; `TAM_GLYPHS=emoji` forces the emoji.
-- **Narrow windows:** columns drop while the title would get narrower than 20 cells: branch first, then project, then the tmux location (with it the `▸` viewer marker; the header still says where the viewer is). Glyph, marker, title and age always stay.
+- **Order:** sessions `Enter` can switch to (marked `💻`) come first, then the rest; within each part, oldest session first (by when its Claude process started). Rows stay where they are: status changes, activity and new summaries never move a row, new sessions appear at the bottom of their part, and a row only moves when a session above it ends or it becomes switchable or stops being so (a viewer attaching or going away, a session's pane appearing). Waiting sessions stay in place; they're highlighted and counted in the header. `s` switches to `status` order (waiting first, then most recent activity) and the other orders, still switchable first; in every order the cursor stays on its session. `tam list` and `tam jump <n>` use the same order with "in tmux" standing in for "switchable" (what `Enter` can reach when tam jumps in place), so `tam jump 2` is row 2 of the list when tam isn't driving a viewer (with background sessions shown, no filter and no grouping).
+- **Rows:** status glyph, switch marker, folder, git branch, short description (the title), tmux location and age, with a blank line between sessions. The longer summary is only in the detail pane (`d`).
+- **Switch marker:** `💻` before the folder means `Enter` will take you to that session from where tam runs: with a viewer, the viewer can be switched (or moved to the session's server); with no viewer, `on_no_viewer` opens a terminal or jumps in place; in a popup or with viewer mode off, any session in tmux. Sessions `Enter` would refuse (in tam's own tmux session, a pinned viewer that's gone, `on_no_viewer = "message"` with no viewer) and sessions outside tmux have no marker. tam picks `>_` instead of `💻` when `TERM` is a console (`linux`, `vt…`, `dumb`) or the locale isn't UTF-8. If your terminal draws `💻` one cell wide (that row's columns shift left by one), set `TAM_GLYPHS=text`; `TAM_GLYPHS=emoji` forces the emoji.
+- **Narrow windows:** columns drop while the description would get narrower than 20 cells: the tmux location first (with it the `▸` viewer marker; the header still says where the viewer is), then branch, then folder. Glyph, marker, description and age always stay.
 
 ### How jumping works
 
@@ -202,16 +191,11 @@ binary = "tmux"
 sockets = []                     # extra tmux socket paths
 poll_interval = "2s"
 
-[ui]
-summary_lines = 3                # wrapped summary lines under each title (0–10); 0 = one-line rows
-
 [viewer]
 mode = "auto"                    # auto: Enter drives the viewer | off: Enter jumps in place
 on_no_viewer = "launch"          # launch | inplace | message ("launch" acts as "inplace" while launch is empty)
 launch = []                      # argv template, see "Opening a viewer terminal automatically"
 launch_timeout = "10s"
-follow = false
-follow_debounce = "250ms"
 include_control_clients = false  # also drive control-mode clients (tmux -CC, e.g. iTerm2)
 ```
 

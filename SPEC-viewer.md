@@ -208,6 +208,8 @@ include_control_clients = false
 
 ## 7. Follow mode
 
+> **Removed on 2026-12-18** (`SPEC-list-layout.md` §13): the user wants switching only on `Enter`. `f`, `--follow`, `follow` and `follow_debounce` no longer exist; the rest of this section is history.
+
 Off by default; toggled with `f`, `--follow` or `follow = true`. When it's on, moving the cursor switches the viewer to the selected session's pane once the cursor has rested for `follow_debounce`.
 
 - **Triggers:** explicit cursor moves only: `j/k`, arrows, page keys, `g g`, `G`, mouse click and wheel. Applies in the sessions and tmux views. Snapshot re-sorts keep the same selected session and don't trigger.

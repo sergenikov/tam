@@ -35,7 +35,6 @@ type Config struct {
 	ProcessScan bool       `toml:"process_scan"`
 	Summarizer  Summarizer `toml:"summarizer"`
 	Tmux        Tmux       `toml:"tmux"`
-	UI          UI         `toml:"ui"`
 	Viewer      Viewer     `toml:"viewer"`
 }
 
@@ -63,21 +62,8 @@ type Viewer struct {
 	OnNoViewer            string   `toml:"on_no_viewer"` // launch | inplace | message
 	Launch                []string `toml:"launch"`       // argv template
 	LaunchTimeout         Duration `toml:"launch_timeout"`
-	Follow                bool     `toml:"follow"`
-	FollowDebounce        Duration `toml:"follow_debounce"`
 	IncludeControlClients bool     `toml:"include_control_clients"`
 }
-
-// UI settings.
-type UI struct {
-	// SummaryLines is how many wrapped summary lines sit under each title
-	// (0 = one-line rows). Every row reserves them, so rows never change
-	// height when a summary changes.
-	SummaryLines int `toml:"summary_lines"`
-}
-
-// MaxSummaryLines bounds ui.summary_lines.
-const MaxSummaryLines = 10
 
 // Default returns the default configuration.
 func Default() Config {
@@ -96,12 +82,10 @@ func Default() Config {
 			Binary:       "tmux",
 			PollInterval: Duration{2 * time.Second},
 		},
-		UI: UI{SummaryLines: 3},
 		Viewer: Viewer{
-			Mode:           "auto",
-			OnNoViewer:     "launch",
-			LaunchTimeout:  Duration{10 * time.Second},
-			FollowDebounce: Duration{250 * time.Millisecond},
+			Mode:          "auto",
+			OnNoViewer:    "launch",
+			LaunchTimeout: Duration{10 * time.Second},
 		},
 	}
 }
@@ -138,12 +122,9 @@ func Load(path string, explicit bool) (Config, error) {
 		}
 		return cfg, err
 	}
-	md, err := toml.Decode(string(data), &cfg)
+	_, err = toml.Decode(string(data), &cfg)
 	if err != nil {
 		return cfg, fmt.Errorf("%s: %w", path, err)
-	}
-	if md.IsDefined("ui", "two_line_rows") {
-		return cfg, fmt.Errorf("%s: ui.two_line_rows was removed: summaries now wrap under each title; use ui.summary_lines (0 = one-line rows)", path)
 	}
 	return cfg, cfg.Validate()
 }
@@ -151,9 +132,6 @@ func Load(path string, explicit bool) (Config, error) {
 // Validate checks enumerated values and fills zero values with defaults.
 func (c *Config) Validate() error {
 	d := Default()
-	if c.UI.SummaryLines < 0 || c.UI.SummaryLines > MaxSummaryLines {
-		return fmt.Errorf("ui.summary_lines: %d is out of range (0–%d)", c.UI.SummaryLines, MaxSummaryLines)
-	}
 	if c.Summarizer.Model == "" {
 		c.Summarizer.Model = d.Summarizer.Model
 	}
@@ -197,9 +175,6 @@ func (c *Config) Validate() error {
 	}
 	if c.Viewer.LaunchTimeout.Duration <= 0 {
 		c.Viewer.LaunchTimeout = d.Viewer.LaunchTimeout
-	}
-	if c.Viewer.FollowDebounce.Duration <= 0 {
-		c.Viewer.FollowDebounce = d.Viewer.FollowDebounce
 	}
 	return nil
 }

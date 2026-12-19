@@ -78,7 +78,6 @@ func newViewerTest(t *testing.T, snap state.Snapshot, mod func(*Options)) (Model
 	adoptInterval, handoverTimeout = time.Millisecond, 50*time.Millisecond
 	h := &viewerHarness{tsnap: snap.Tmux, fb: &fakeBackend{ch: make(chan state.Snapshot, 1)}}
 	o := Options{Store: h.fb, First: snap, ShowBg: true, Tmux: mutLister{snap: &h.tsnap}, TmuxPath: "/usr/bin/tmux",
-		Viewer: ViewerOptions{FollowDebounce: time.Millisecond},
 		Exec: func(argv []string) error {
 			h.execs = append(h.execs, argv)
 			if len(h.fail) > 0 {
@@ -351,46 +350,25 @@ func TestViewerHandoverVerified(t *testing.T) {
 	}
 }
 
-func TestViewerFollow(t *testing.T) {
-	m, h := newViewerTest(t, viewerSnapshot(tamC, viewerC), func(o *Options) { o.Viewer.Follow = true })
-	if !strings.Contains(ansi.Strip(m.renderHeader()), "follow") {
-		t.Fatal("header should show follow")
+// TestCursorMovesNeverSwitch: only Enter (or a double-click) switches the
+// viewer; moving the cursor, a single click and f do nothing to it.
+func TestCursorMovesNeverSwitch(t *testing.T) {
+	m, h := newViewerTest(t, viewerSnapshot(tamC, viewerC), nil)
+	for _, k := range []string{"j", "k", "G", "f", "k"} {
+		m = hit(m, k)
 	}
-	// Two quick moves: only the last scheduled follow acts.
-	m = selectKey(t, m, "e")
-	nm, c1 := m.Update(keyMsg("k")) // → a
-	m = nm.(Model)
-	nm, c2 := m.Update(keyMsg("j")) // → e (other server: skipped)
-	m = nm.(Model)
-	nm, c3 := m.Update(keyMsg("k")) // → a
-	m = nm.(Model)
-	m = drive(drive(drive(m, c1), c2), c3)
-	if len(h.execs) != 1 || h.execs[0][3] != "switch-client" || h.execs[0][7] != "$1:@2.%4" {
-		t.Fatalf("follow: %v", h.execs)
-	}
-	// Back and forth within one poll interval: the snapshot still says the
-	// viewer is on scratch (%9), but tam sent it to %4, so moving to the
-	// tmux view's scratch pane switches again.
 	m = hit(m, "t")
-	for i, r := range m.trows {
-		if r.isPane && r.pane.PaneID == "%9" {
-			m.tcursor = i - 1
-		}
-	}
 	m = hit(m, "j")
-	if len(h.execs) != 2 || h.execs[1][7] != "$2:@5.%9" {
-		t.Fatalf("back: %v", h.execs)
+	m = hit(m, "t")
+	if len(h.execs) != 0 {
+		t.Fatalf("moves switched the viewer: %v", h.execs)
 	}
-	// The window row above targets the same pane, which the viewer already
-	// shows: nothing runs. f turns follow off.
-	m = hit(m, "k")
-	if len(h.execs) != 2 {
-		t.Fatalf("already there: %v", h.execs)
+	if strings.Contains(ansi.Strip(m.renderHeader()), "follow") {
+		t.Fatal("header mentions follow")
 	}
-	m = hit(m, "f")
-	m = hit(m, "k")
-	if m.vs.follow || len(h.execs) != 2 {
-		t.Fatalf("off: %v", h.execs)
+	m = hit(m, "enter")
+	if len(h.execs) != 1 {
+		t.Fatalf("enter: %v", h.execs)
 	}
 }
 
@@ -433,7 +411,7 @@ func TestViewerHelpListsKeys(t *testing.T) {
 	m, _ := newViewerTest(t, viewerSnapshot(tamC, viewerC), nil)
 	m = hit(m, "?")
 	plain := ansi.Strip(m.View())
-	for _, want := range []string{"jump here", "choose the viewer", "follow"} {
+	for _, want := range []string{"jump here", "choose the viewer"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("help missing %q", want)
 		}

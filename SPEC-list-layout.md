@@ -2,7 +2,7 @@
 
 Changes the sessions view (`SPEC.md` §6.1). Everything in `SPEC.md` and `SPEC-viewer.md` still holds unless this document says otherwise. The tmux view (`t`), the detail pane and the viewer picker are unchanged except where §7 says so.
 
-**Status: implemented.** This version folds in the review (`SPEC-list-layout-review.md`) and the user's decisions; §12 lists what changed from the first draft and why.
+**Status: implemented, then partly superseded by §13** (summaries left the list; rows are one line plus a blank line; switchable sessions sort first; follow mode removed). This version folds in the review (`SPEC-list-layout-review.md`) and the user's decisions; §12 lists what changed from the first draft and why.
 
 ## 1. Purpose
 
@@ -282,3 +282,13 @@ summary_lines = 3                # wrapped summary lines under each title (0–1
 - **Marker meaning** changed from "has a tmux pane" to "Enter will switch to it" (user decision), including popup mode (review nit).
 - **Nits:** §2 corrections; `tests…` truncation; `▸` hidden with the location column noted under follow mode; group header kept visible when moving up; cursor's summary lines marked with a reversed first cell.
 - **Not built:** the review's optional width-dependent reservation `min(summary_lines, ceil(240/(w−5)) + 1)`; it only differs from 3 at widths above ~245 columns.
+
+## 13. Follow-up (2026-12-18, user requests after using it)
+
+The user asked for four more changes; they override §3, §4.1, §5 and §8 where they conflict.
+
+- **Switchable sessions first.** After the chosen sort, sessions the marker would mark (`switchable()`, §5.1) move above the rest, each part keeping the sort's order. This applies to every sort mode and within groups. Rows now also move when a session becomes or stops being switchable (a viewer attaching or leaving, a pane appearing); the list is rebuilt on every snapshot and when the viewer picker pins, sets auto or turns the viewer off. `tam list` and `tam jump <n>` (no viewer context) use "in tmux" instead (`state.SortTmuxFirst`), which equals the list whenever tam jumps in place.
+- **Row content: folder, branch, short description.** A row is: status glyph, marker, project (folder), branch, title, tmux location, age. The summary (long description) is no longer in the list; the detail pane (`d`) still shows it. `[ui] summary_lines` and the `[ui]` section are gone (an old key is ignored like any unknown key). Badges follow the title while it keeps 12 cells, else they're left out.
+- **A blank line between sessions.** Every session row is 2 lines: the row and a blank line (group headers stay 1 line), so the fixed-height rules of §3/§6 still hold.
+- **Narrow widths:** columns drop while the title would be under 20 cells, now in the order tmux location, branch, project (folder and branch were asked to lead the row). Thresholds: all columns from 75, no location from 62, project only from 45.
+- **Switching only on Enter.** Follow mode (`SPEC-viewer.md` §7: `f`, `--follow`, `[viewer] follow`, `follow_debounce`) is removed. Moving the cursor or a single click never switches; `Enter`, `i` and a double-click do.

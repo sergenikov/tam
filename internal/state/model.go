@@ -175,6 +175,13 @@ func SortStarted(ss []Session) {
 	sort.SliceStable(ss, func(i, j int) bool { return StartedBefore(ss[i], ss[j]) })
 }
 
+// SortTmuxFirst moves sessions running in tmux (the ones a jump can reach)
+// before the rest, keeping each part's order. It matches the TUI's
+// switchable-first list when tam jumps in place.
+func SortTmuxFirst(ss []Session) {
+	sort.SliceStable(ss, func(i, j int) bool { return ss[i].Tmux != nil && ss[j].Tmux == nil })
+}
+
 // SortStatus sorts waiting, then working, then idle; most recent first
 // within each.
 func SortStatus(ss []Session) {
