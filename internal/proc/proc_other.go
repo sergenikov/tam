@@ -34,3 +34,9 @@ func HostDomain() (ids []string, pidNS string) { return nil, "" }
 
 // startTicks is unsupported on this OS.
 func startTicks(pid int) (string, error) { return "", ErrUnsupported }
+
+// CommandsSupported is false on this OS.
+func CommandsSupported() bool { return false }
+
+// Table is unsupported on this OS.
+func Table() ([]Proc, error) { return nil, ErrUnsupported }

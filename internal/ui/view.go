@@ -167,16 +167,25 @@ func (m Model) layout(w int) rowLayout {
 	return l
 }
 
-// sessionLines is the height of every session row: the row and the blank
-// line after it.
+// sessionLines is the height of a session row: the row and the blank line
+// after it. A session's subagent child rows sit between the row and its
+// blank line: then the session row and every child but the last are one
+// line, and the last child carries the blank.
 const sessionLines = 2
 
 // rowLines is the height of row i (group headers are one line).
 func (m Model) rowLines(i int) int {
-	if m.rows[i].header != "" {
+	if m.rows[i].header != "" || m.followedByChild(i) {
 		return 1
 	}
 	return sessionLines
+}
+
+// followedByChild reports whether row i is followed by a child row of the
+// same session.
+func (m Model) followedByChild(i int) bool {
+	return i+1 < len(m.rows) && m.rows[i+1].agent != nil && m.rows[i].header == "" &&
+		m.rows[i+1].session.Key == m.rows[i].session.Key
 }
 
 // linesBetween is the height of rows [a, b).
@@ -441,8 +450,14 @@ func (m Model) renderList(w, h int) string {
 			out = append(out, fit(styleGroup.Render("▾ "+r.header), w))
 			continue
 		}
-		mark := r.session.Tmux != nil && vpane != "" && r.session.Tmux.Socket == vsock && r.session.Tmux.PaneID == vpane
-		out = append(out, m.renderRow(r.session, l, switchable(r.session), mark, i == m.cursor)...)
+		var lines []string
+		if r.agent != nil {
+			lines = m.renderAgentRow(*r.agent, r.indent, l.w, i == m.cursor)
+		} else {
+			mark := r.session.Tmux != nil && vpane != "" && r.session.Tmux.Socket == vsock && r.session.Tmux.PaneID == vpane
+			lines = m.renderRow(r.session, l, switchable(r.session), mark, i == m.cursor)
+		}
+		out = append(out, lines[:m.rowLines(i)]...)
 	}
 	_ = h // a row taller than the list is clipped by padLines
 	return strings.Join(out, "\n")
@@ -466,12 +481,10 @@ func (m Model) renderRow(s state.Session, l rowLayout, switchable, mark, selecte
 		title = "Waiting: " + s.WaitingFor
 	}
 	titleCell := title
-	if tags, warn := badgeParts(s); len(tags) > 0 || warn {
-		// Badges follow the title only while it keeps minBadgeTitleW cells.
-		badges := renderBadges(tags, warn)
-		if tw := l.titleW - ansi.StringWidth(badges) - 1; tw >= minBadgeTitleW {
-			titleCell = fit(title, tw) + " " + badges
-		}
+	if badges := rowBadges(s, l.titleW-minBadgeTitleW); badges != "" {
+		// Badges take cells from the title only while it keeps
+		// minBadgeTitleW of them.
+		titleCell = fit(title, l.titleW-ansi.StringWidth(badges)) + badges
 	}
 	titleCell = fit(titleCell, l.titleW)
 	if s.Status == state.Waiting {
@@ -516,12 +529,74 @@ func orDash(s string) string {
 	return s
 }
 
-// badgeParts is a session's tags ([bg,sdk,…]) and whether it has a summary
-// error (⚠).
+// rowBadges is what follows a row's title, each part after a space, in at
+// most avail cells: the running command ($ go test +1), the tags
+// ([bg,2 agents]) and ⚠ (summary error). When they don't all fit, the
+// command shrinks to its program name and then to $, and is the last part
+// left out; ⚠ goes before the tags.
+func rowBadges(s state.Session, avail int) string {
+	tags, warn := badgeParts(s)
+	cmd := commandBadges(s)
+	used := 0
+	pick := ""
+	for _, c := range cmd {
+		if w := 1 + ansi.StringWidth(c); w <= avail {
+			pick, used = c, w
+			break
+		}
+	}
+	showWarn := warn && used+2 <= avail
+	if showWarn {
+		used += 2
+	}
+	tagText := ""
+	if len(tags) > 0 {
+		tagText = "[" + strings.Join(tags, ",") + "]"
+		if used+1+ansi.StringWidth(tagText) > avail {
+			tagText = ""
+		}
+	}
+	out := ""
+	if pick != "" {
+		out += " " + styleWorking.Render(pick)
+	}
+	if tagText != "" {
+		out += " " + styleBadge.Render(tagText)
+	}
+	if showWarn {
+		out += " " + styleWarn.Render("⚠")
+	}
+	return out
+}
+
+// commandBadges is the command badge from widest to narrowest:
+// "$ go test +1", "$ go +1", "$".
+func commandBadges(s state.Session) []string {
+	if len(s.Commands) == 0 {
+		return nil
+	}
+	more := ""
+	if n := len(s.Commands) - 1; n > 0 {
+		more = fmt.Sprintf(" +%d", n)
+	}
+	label := s.Commands[0].Label
+	prog, _, _ := strings.Cut(label, " ")
+	out := []string{"$ " + label + more}
+	if prog != label {
+		out = append(out, "$ "+prog+more)
+	}
+	return append(out, "$")
+}
+
+// badgeParts is a session's tags ([bg,parked,sdk,…,2 agents]) and whether
+// it has a summary error (⚠).
 func badgeParts(s state.Session) ([]string, bool) {
 	var b []string
 	if s.IsBg() {
 		b = append(b, "bg")
+	}
+	if s.Parked {
+		b = append(b, "parked")
 	}
 	if s.IsSDK() {
 		b = append(b, "sdk")
@@ -532,21 +607,52 @@ func badgeParts(s state.Session) ([]string, bool) {
 	if s.SummaryState == state.SummaryNone {
 		b = append(b, "no-summary")
 	}
+	switch n := s.RunningAgents(); {
+	case n == 1:
+		b = append(b, "1 agent")
+	case n > 1:
+		b = append(b, fmt.Sprintf("%d agents", n))
+	}
 	return b, s.SummaryErr != ""
 }
 
-func renderBadges(b []string, warn bool) string {
-	out := ""
-	if len(b) > 0 {
-		out = styleBadge.Render("[" + strings.Join(b, ",") + "]")
+// agentGlyph: spinner while running, the idle glyph when quiet, ✓ when done.
+func (m Model) agentGlyph(a state.Subagent) string {
+	switch a.State {
+	case state.AgentRunning:
+		return styleWorking.Render(spinnerFrames[m.frame%len(spinnerFrames)])
+	case state.AgentQuiet:
+		return styleDim.Render("○")
 	}
-	if warn {
-		if out != "" {
-			out += " "
-		}
-		out += styleWarn.Render("⚠")
+	return styleDim.Render("✓")
+}
+
+// agentTypeW bounds a child row's type column.
+const agentTypeW = 16
+
+// renderAgentRow renders a subagent's child row, exactly w cells wide, and
+// a blank line: indent, "└ ", glyph, type, description, age. A finished
+// agent is dimmed.
+func (m Model) renderAgentRow(a state.Subagent, indent, w int, selected bool) []string {
+	prefix := strings.Repeat(" ", indent) + "└ " + m.agentGlyph(a) + " "
+	typ := a.Type
+	if typ == "" {
+		typ = "agent"
 	}
-	return out
+	if tw := ansi.StringWidth(typ); tw > agentTypeW {
+		typ = fit(typ, agentTypeW)
+	}
+	age := fmt.Sprintf("%*s", ageW, Ago(m.now, a.LastActivity))
+	bodyW := w - ansi.StringWidth(prefix) - 1 - ageW
+	body := fit(typ+"  "+a.Description, max(0, bodyW))
+	line := fit(prefix+body+" "+styleDim.Render(age), w)
+	switch {
+	case selected:
+		line = styleSelected.Render(ansi.Strip(line))
+	case a.State == state.AgentDone:
+		line = styleDim.Render(ansi.Strip(line))
+	}
+	return []string{line, strings.Repeat(" ", max(0, w))}
 }
 
 func (m Model) renderDetail(s state.Session, w int) string {
@@ -556,6 +662,28 @@ func (m Model) renderDetail(s state.Session, w int) string {
 			return
 		}
 		b.WriteString(styleLabel.Render(fmt.Sprintf("%-13s", label)) + " " + v + "\n")
+	}
+	if a, ok := m.selectedAgentRow(); ok {
+		b.WriteString(styleHeader.Render(ansi.Truncate(a.Type+": "+a.Description, w, "…")) + "\n\n")
+		st := a.State
+		if a.State == state.AgentQuiet {
+			st += " (running; transcript unchanged for " + Ago(m.now, a.LastActivity) + ")"
+		}
+		line("subagent", st)
+		line("agent id", a.ID)
+		line("parent agent", a.ParentID)
+		line("model", a.Model)
+		mode := "foreground"
+		if a.Background {
+			mode = "background"
+		}
+		line("mode", mode)
+		if !a.StartedAt.IsZero() {
+			line("started", a.StartedAt.Format("15:04:05")+" ("+Ago(m.now, a.StartedAt)+" ago)")
+		}
+		line("last activity", Ago(m.now, a.LastActivity)+" ago")
+		line("session", s.Title)
+		return b.String()
 	}
 	b.WriteString(styleHeader.Render(ansi.Truncate(s.Title, w, "…")) + "\n")
 	if s.Summary != "" {
@@ -591,8 +719,23 @@ func (m Model) renderDetail(s state.Session, w int) string {
 			loc += "  " + s.Tmux.Socket
 		}
 		line("tmux", loc+"  (via "+s.Tmux.Method+")")
+	} else if s.IsBg() {
+		line("tmux", "none (bg sessions run in Claude's daemon)")
 	} else {
 		line("tmux", "not running in tmux")
+	}
+	if s.Bg != nil {
+		line("bg job", fmt.Sprintf("%s  pid %d  session %s", s.Bg.JobID, s.Bg.PID, s.Bg.ID))
+	}
+	if s.IsBg() && s.JobID != "" {
+		line("attach", "claude attach "+s.JobID)
+	}
+	if s.Parked {
+		note := "bg job " + s.ParkedJobID + " isn't running"
+		if s.StatusRaw != "" {
+			note += "; the file's status (" + s.StatusRaw + ") is from before parking"
+		}
+		line("parked", note)
 	}
 	sum := s.SummaryState
 	if !s.SummaryAt.IsZero() {
@@ -605,6 +748,39 @@ func (m Model) renderDetail(s state.Session, w int) string {
 	if s.LastPrompt != "" {
 		b.WriteString("\n" + styleLabel.Render("last prompt") + "\n" + wrap(ansi.Truncate(s.LastPrompt, 600, "…"), w) + "\n")
 	}
+	if len(s.Commands) > 0 {
+		b.WriteString("\n" + styleLabel.Render("running commands") + "\n")
+		for _, c := range s.Commands {
+			text := "$ " + c.Label + "  " + styleDim.Render(elapsed(m.now.Sub(c.StartedAt))+"  pid "+fmt.Sprint(c.PID))
+			if c.Processes > 1 {
+				text += styleDim.Render(fmt.Sprintf("  %d processes", c.Processes))
+			}
+			if c.Detached {
+				text += styleDim.Render("  (detached)")
+			}
+			b.WriteString("  " + ansi.Truncate(text, w-2, "…") + "\n")
+			if c.Args != "" {
+				b.WriteString("    " + ansi.Truncate(c.Args, w-4, "…") + "\n")
+			}
+		}
+	}
+	if s.HelperProcs > 0 {
+		n := fmt.Sprintf("%d helper processes (MCP/LSP)", s.HelperProcs)
+		if s.HelperProcs == 1 {
+			n = "1 helper process (MCP/LSP)"
+		}
+		line("helpers", n)
+	}
+	if len(s.Subagents) > 0 || s.SubagentsFinished > 0 {
+		b.WriteString("\n" + styleLabel.Render("subagents") + "\n")
+		for _, a := range s.Subagents {
+			text := m.agentGlyph(a) + " " + a.Type + "  " + a.Description + styleDim.Render("  ("+Ago(m.now, a.LastActivity)+")")
+			b.WriteString("  " + ansi.Truncate(text, w-2, "…") + "\n")
+		}
+		if s.SubagentsFinished > 0 {
+			b.WriteString("  " + styleDim.Render(fmt.Sprintf("%d finished in this conversation", s.SubagentsFinished)) + "\n")
+		}
+	}
 	if len(s.ToolCalls) > 0 {
 		b.WriteString("\n" + styleLabel.Render("recent tool calls") + "\n")
 		for _, c := range s.ToolCalls {
@@ -612,6 +788,20 @@ func (m Model) renderDetail(s state.Session, w int) string {
 		}
 	}
 	return b.String()
+}
+
+// elapsed renders a running time: "45s", "1m12s", "2h03m".
+func elapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
 }
 
 func wrap(s string, w int) string {
@@ -661,7 +851,8 @@ func (m Model) renderHelp() string {
 		h := k.Help()
 		b.WriteString(fmt.Sprintf("  %-12s %s\n", h.Key, h.Desc))
 	}
-	b.WriteString("\n" + styleDim.Render("Glyphs: ● working  ◐ waiting for input  ○ idle  "+m.marker()+" Enter switches to it   Badges: [bg] [sdk] [no-summary] ⚠ summary error"))
+	b.WriteString("\n" + styleDim.Render("Glyphs: ● working  ◐ waiting for input  ○ idle  "+m.marker()+" Enter switches to it   Badges: $ cmd running command  [bg] [parked] [N agents] [sdk] [no-summary] ⚠ summary error"))
+	b.WriteString("\n" + styleDim.Render("Subagents: └ rows under their session (● running, ○ quiet for 2 minutes, ✓ finished, shown for a minute); Enter on one acts on its session"))
 	return b.String()
 }
 

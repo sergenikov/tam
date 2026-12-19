@@ -45,6 +45,9 @@ type Options struct {
 
 	ProcessScan bool
 
+	// Commands is CommandsLabels (default), CommandsArgs or CommandsOff.
+	Commands string
+
 	Logger *slog.Logger
 
 	// Test hooks.
@@ -55,6 +58,11 @@ type Options struct {
 	SelfPID   int
 	HostIDs   []string
 	HostPidNS string
+	// Process table and argv for command scans; nil ProcTable uses the OS
+	// (when proc.CommandsSupported).
+	ProcTable func() ([]proc.Proc, error)
+	ProcArgv  func(pid int) ([]string, error)
+	ProcExe   func(pid int) (string, error)
 }
 
 type sess struct {
@@ -77,6 +85,10 @@ type sess struct {
 	scanned    bool // from process scan, no session file
 	scanCwd    string
 	transDirty bool
+
+	cmds    []Command
+	helpers int
+	agents  *agentTracker
 }
 
 // Store owns session state. Create with New, call Load once, then Run.
@@ -107,6 +119,16 @@ type Store struct {
 	tick      int
 	visible   map[string]bool
 	dirtyFlag bool
+
+	byAgentDir map[string]string // watched subagents dir -> session key
+	wrappers   map[int]int       // Bash wrappers seen alive -> session pid
+	argvCache  map[procKey]*argvEntry
+	// pairs is the current fold (anchor key -> bg key); folded anchors
+	// aren't summarized. memberSeen records when each parked job was last
+	// seen live (root|job).
+	pairs      map[string]string
+	memberSeen map[string]time.Time
+	lastSig    string
 }
 
 // New returns a Store.
@@ -135,6 +157,18 @@ func New(o Options) *Store {
 	if o.TmuxInterval <= 0 {
 		o.TmuxInterval = 2 * time.Second
 	}
+	if o.Commands == "" {
+		o.Commands = CommandsLabels
+	}
+	if o.ProcTable == nil && proc.CommandsSupported() {
+		o.ProcTable = proc.Table
+	}
+	if o.ProcArgv == nil {
+		o.ProcArgv = proc.Cmdline
+	}
+	if o.ProcExe == nil {
+		o.ProcExe = proc.Exe
+	}
 	if o.SummarizerState == "" {
 		if o.Summarizer != nil {
 			o.SummarizerState = "on"
@@ -155,6 +189,10 @@ func New(o Options) *Store {
 		focused:     true,
 		own:         tmux.OwnFromEnv(),
 		visible:     map[string]bool{},
+		byAgentDir:  map[string]string{},
+		argvCache:   map[procKey]*argvEntry{},
+		pairs:       map[string]string{},
+		memberSeen:  map[string]time.Time{},
 	}
 	s.ownSock = s.own.Socket
 	if o.Summarizer != nil {
@@ -184,6 +222,7 @@ func (s *Store) Load(ctx context.Context) Snapshot {
 	if s.o.ProcessScan {
 		s.processScan()
 	}
+	s.scanCommands()
 	s.refreshTmux(ctx)
 	return s.snapshot()
 }
@@ -229,6 +268,9 @@ func (s *Store) LoadTranscripts() {
 	wg.Wait()
 	for _, x := range todo {
 		s.observe(x, now, x.tail.TakeNewItems())
+	}
+	for _, x := range s.sessions {
+		s.refreshAgents(x)
 	}
 }
 
@@ -352,6 +394,7 @@ func (s *Store) tmuxInterval() time.Duration {
 
 func (s *Store) emit() {
 	snap := s.snapshot()
+	s.lastSig = sessionsSig(snap.Sessions)
 	select {
 	case <-s.out:
 	default:
@@ -481,6 +524,7 @@ func (s *Store) drop(key string) {
 		}
 	}
 	s.sched.Remove(key)
+	s.dropAgents(x)
 	delete(s.sessions, key)
 }
 
@@ -540,6 +584,10 @@ func (s *Store) observe(x *sess, now time.Time, newItems int) {
 	if s.pool == nil || x.tail == nil {
 		return
 	}
+	if _, folded := s.pairs[x.key]; folded {
+		// The bg half is summarized instead (Session.SummaryKey).
+		return
+	}
 	s.sched.Observe(x.key, s.input(x), now, newItems)
 }
 
@@ -552,6 +600,9 @@ func (s *Store) flushTranscripts() bool {
 			if s.updateTranscript(x, now) {
 				changed = true
 			}
+		}
+		if x.agents != nil && x.agents.dirty && s.refreshAgents(x) {
+			changed = true
 		}
 	}
 	return changed
@@ -617,6 +668,19 @@ func (s *Store) handleEvent(ev fsnotify.Event) bool {
 			return true
 		}
 	}
+	if key, ok := s.byAgentDir[dir]; ok {
+		if x := s.sessions[key]; x != nil && x.agents != nil {
+			x.agents.dirty = true
+			return true
+		}
+	}
+	if key, ok := s.byAgentDir[filepath.Clean(ev.Name)]; ok && ev.Has(fsnotify.Remove|fsnotify.Rename) {
+		// The subagents directory itself went away; look for it again.
+		if x := s.sessions[key]; x != nil && x.agents != nil {
+			x.agents.watched, x.agents.dirty = false, true
+			delete(s.byAgentDir, filepath.Clean(ev.Name))
+		}
+	}
 	return false
 }
 
@@ -678,6 +742,20 @@ func (s *Store) periodic() bool {
 		if s.processScan() {
 			changed = true
 		}
+	}
+	// Commands every 2 s whatever the focus: in viewer mode tam is
+	// unfocused by design (one scan costs well under a millisecond).
+	if s.scanCommands() {
+		changed = true
+	}
+	for _, x := range s.sessions {
+		if s.refreshAgents(x) {
+			changed = true
+		}
+	}
+	// Graces and agent states change with time alone.
+	if !changed && sessionsSig(s.snapshot().Sessions) != s.lastSig {
+		changed = true
 	}
 	if s.tick%30 == 0 {
 		var ids []string
@@ -753,6 +831,9 @@ func (s *Store) sockets() []string {
 		socks = append(socks, s.ownSock)
 	}
 	for _, x := range s.sessions {
+		if x.file.Kind == "bg" {
+			continue // bg sessions run in Claude's daemon pty, never a pane
+		}
 		s.readEnv(x)
 		if sock := tmux.SocketFromEnv(x.env["TMUX"]); sock != "" {
 			socks = append(socks, sock)
@@ -792,6 +873,13 @@ func (s *Store) refreshTmux(ctx context.Context) bool {
 
 func (s *Store) locate(x *sess) {
 	if x == nil || s.tmuxSnap.Empty() {
+		return
+	}
+	if x.file.Kind == "bg" {
+		// bg sessions run in Claude's daemon pty. Their parent chain leads
+		// through the daemon to whichever interactive session started it,
+		// so a ppid walk would find that session's pane.
+		x.loc = nil
 		return
 	}
 	s.readEnv(x)
@@ -880,7 +968,7 @@ func (s *Store) SummarizeNow(ctx context.Context) {
 		return
 	}
 	for _, x := range s.sessions {
-		if x.tail == nil {
+		if _, folded := s.pairs[x.key]; x.tail == nil || folded {
 			continue
 		}
 		in := s.input(x)
@@ -924,17 +1012,75 @@ func (s *Store) snapshot() Snapshot {
 		Summarizer:    s.o.SummarizerState,
 		At:            s.o.Now(),
 	}
+	views := make([]Session, 0, len(s.sessions))
 	for _, x := range s.sessions {
-		snap.Sessions = append(snap.Sessions, s.view(x))
+		views = append(views, s.view(x, snap.At))
 	}
+	SortStarted(views)
+	rows, pairs := Fold(views, snap.At, func(root, job string) time.Time { return s.memberSeen[root+"|"+job] })
+	s.setPairs(pairs, snap.At)
+	snap.Sessions = rows
 	SortStarted(snap.Sessions)
 	SortTmuxFirst(snap.Sessions)
 	return snap
 }
 
-func (s *Store) view(x *sess) Session {
+// setPairs updates which anchors are folded: a newly folded anchor leaves
+// the scheduler (its bg half is summarized), an unfolded one rejoins it.
+func (s *Store) setPairs(pairs map[string]string, now time.Time) {
+	for a, m := range pairs {
+		if _, was := s.pairs[a]; !was {
+			s.sched.Remove(a)
+		}
+		if x := s.sessions[m]; x != nil {
+			s.memberSeen[x.file.Root+"|"+x.file.JobID] = now
+		}
+	}
+	old := s.pairs
+	s.pairs = pairs
+	for a := range old {
+		if _, still := pairs[a]; !still {
+			if x := s.sessions[a]; x != nil {
+				s.applyCache(x)
+				s.observe(x, now, 0)
+			}
+		}
+	}
+	if len(s.memberSeen) > 0 {
+		parked := map[string]bool{}
+		for _, x := range s.sessions {
+			parked[x.file.Root+"|"+x.file.ParkedJobID] = true
+		}
+		for k := range s.memberSeen {
+			if !parked[k] {
+				delete(s.memberSeen, k)
+			}
+		}
+	}
+}
+
+// sessionsSig captures what of a snapshot changes with time alone: rows,
+// [parked] tags and subagent states.
+func sessionsSig(ss []Session) string {
+	var b strings.Builder
+	for _, x := range ss {
+		b.WriteString(x.Key)
+		if x.Parked {
+			b.WriteString("+p")
+		}
+		for _, a := range x.Subagents {
+			b.WriteString("," + a.ID + a.State)
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+func (s *Store) view(x *sess, now time.Time) Session {
 	f := x.file
 	v := Session{
+		JobID: f.JobID, ParkedJobID: f.ParkedJobID, Spare: f.Spare, UpdatedAt: f.UpdatedAt,
+		SummaryKey: x.key, hasSummary: x.hasResult, HelperProcs: x.helpers,
 		Key: x.key, ID: f.SessionID, PID: f.PID, Root: f.Root,
 		Kind: f.Kind, Entrypoint: f.Entrypoint, Version: f.Version,
 		Cwd: textutil.Sanitize(f.Cwd), Project: textutil.Sanitize(project(f.Cwd)),
@@ -963,6 +1109,15 @@ func (s *Store) view(x *sess) Session {
 		for _, it := range x.tail.LastToolCalls(5) {
 			v.ToolCalls = append(v.ToolCalls, it.String())
 		}
+	}
+	if len(x.cmds) > 0 {
+		v.Commands = append([]Command(nil), x.cmds...)
+	}
+	agents, done, agentLast := agentViews(x, now)
+	v.Subagents, v.finishedIDs, v.SubagentsFinished = agents, done, len(done)
+	if agentLast.After(last) {
+		// The parent transcript isn't written while background agents work.
+		last = agentLast
 	}
 	if last.IsZero() {
 		last = f.StartedAt

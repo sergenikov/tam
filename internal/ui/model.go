@@ -78,7 +78,14 @@ var sortNames = []string{"started", "status", "activity", "project", "tmux"}
 type row struct {
 	header  string // group header (not selectable) when non-empty
 	session state.Session
+	// agent is set on a subagent's child row (session is its parent);
+	// indent is the cells before its "└ ".
+	agent  *state.Subagent
+	indent int
 }
+
+// isSession reports a session row (not a header, not a child row).
+func (r row) isSession() bool { return r.header == "" && r.agent == nil }
 
 type tmuxRow struct {
 	depth  int
@@ -116,6 +123,11 @@ type Model struct {
 	toffset int
 
 	selectedKey string
+	// selectedKeys are every store key of the selected row (a folded row
+	// has two), so the cursor follows a conversation whose interactive half
+	// ends. selectedAgent is the subagent id when a child row is selected.
+	selectedKeys  []string
+	selectedAgent string
 	// lostKey is a selected session that vanished from the snapshot; it
 	// gets the cursor back if it reappears before the next explicit move.
 	lostKey  string
@@ -298,7 +310,11 @@ func (m Model) needsSpinner() bool {
 	}
 	start, end := m.visibleRange()
 	for i := start; i < end && i < len(m.rows); i++ {
-		if m.rows[i].header == "" && m.rows[i].session.Status == state.Working {
+		r := m.rows[i]
+		if r.agent != nil && r.agent.State == state.AgentRunning {
+			return true
+		}
+		if r.isSession() && r.session.Status == state.Working {
 			return true
 		}
 	}
@@ -313,8 +329,8 @@ func (m *Model) syncVisible() {
 	start, end := m.visibleRange()
 	var keys []string
 	for i := start; i < end && i < len(m.rows); i++ {
-		if m.rows[i].header == "" {
-			keys = append(keys, m.rows[i].session.Key)
+		if m.rows[i].isSession() {
+			keys = append(keys, summaryKey(m.rows[i].session))
 		}
 	}
 	sig := strings.Join(keys, ",")
@@ -465,7 +481,7 @@ func (m Model) handleKey(k tea.KeyMsg) (Model, tea.Cmd) {
 		m.showDetail = !m.showDetail
 	case "r":
 		if s, ok := m.selected(); ok && m.o.Store != nil {
-			m.o.Store.Resummarize(s.Key)
+			m.o.Store.Resummarize(summaryKey(s))
 			m.setMessage("re-summarizing " + s.Title)
 		}
 	case "b":
@@ -492,12 +508,40 @@ func (m *Model) pageSize() int {
 	return max(1, end-start)
 }
 
-// selected returns the session under the cursor (sessions view).
+// selected returns the session under the cursor (sessions view); on a
+// subagent's child row, its parent session.
 func (m Model) selected() (state.Session, bool) {
 	if m.view != viewSessions || m.cursor < 0 || m.cursor >= len(m.rows) || m.rows[m.cursor].header != "" {
 		return state.Session{}, false
 	}
 	return m.rows[m.cursor].session, true
+}
+
+// selectedAgentRow is the subagent under the cursor, if a child row is.
+func (m Model) selectedAgentRow() (*state.Subagent, bool) {
+	if _, ok := m.selected(); !ok || m.rows[m.cursor].agent == nil {
+		return nil, false
+	}
+	return m.rows[m.cursor].agent, true
+}
+
+// summaryKey is the store key whose transcript a row's summary comes from.
+func summaryKey(s state.Session) string {
+	if s.SummaryKey != "" {
+		return s.SummaryKey
+	}
+	return s.Key
+}
+
+// selectRow puts the cursor on row i and remembers what it shows.
+func (m *Model) selectRow(i int) {
+	m.cursor = i
+	r := m.rows[i]
+	m.selectedKey, m.selectedKeys = r.session.Key, r.session.Keys()
+	m.selectedAgent = ""
+	if r.agent != nil {
+		m.selectedAgent = r.agent.ID
+	}
 }
 
 func (m *Model) move(d int) {
@@ -522,8 +566,7 @@ func (m *Model) move(d int) {
 	if c < 0 || c >= len(m.rows) {
 		return
 	}
-	m.cursor = c
-	m.selectedKey = m.rows[c].session.Key
+	m.selectRow(c)
 	m.clampScroll()
 }
 
@@ -548,8 +591,7 @@ func (m *Model) moveTo(i int) {
 		m.move(-1)
 		return
 	}
-	m.cursor = i
-	m.selectedKey = m.rows[i].session.Key
+	m.selectRow(i)
 	m.clampScroll()
 }
 
@@ -618,12 +660,12 @@ func (m *Model) rebuild() {
 		for _, g := range order {
 			m.rows = append(m.rows, row{header: g})
 			for _, s := range groups[g] {
-				m.rows = append(m.rows, row{session: s})
+				m.rows = appendSession(m.rows, s)
 			}
 		}
 	} else {
 		for _, s := range ss {
-			m.rows = append(m.rows, row{session: s})
+			m.rows = appendSession(m.rows, s)
 		}
 	}
 	m.restoreSelection(prevCursor)
@@ -634,25 +676,74 @@ func (m *Model) rebuild() {
 	m.clampScroll()
 }
 
-// restoreSelection puts the cursor back on the selected session. If that
+// appendSession adds a session row and its subagents' child rows: by start
+// time, a depth-2 agent under its parent agent when that's shown, else
+// under the session.
+func appendSession(rows []row, s state.Session) []row {
+	rows = append(rows, row{session: s})
+	if len(s.Subagents) == 0 {
+		return rows
+	}
+	ids := map[string]bool{}
+	for _, a := range s.Subagents {
+		ids[a.ID] = true
+	}
+	kids := map[string][]*state.Subagent{}
+	var top []*state.Subagent
+	for i := range s.Subagents {
+		a := &s.Subagents[i]
+		if a.ParentID != "" && a.ParentID != a.ID && ids[a.ParentID] {
+			kids[a.ParentID] = append(kids[a.ParentID], a)
+		} else {
+			top = append(top, a)
+		}
+	}
+	for _, a := range top {
+		rows = append(rows, row{session: s, agent: a, indent: 5})
+		for _, k := range kids[a.ID] {
+			rows = append(rows, row{session: s, agent: k, indent: 7})
+		}
+	}
+	return rows
+}
+
+// restoreSelection puts the cursor back on the selected session, and on
+// the selected subagent's child row while it's there (else its session).
+// A folded row is found by any of its keys, so the cursor follows a
+// conversation from its folded row to its standalone bg row. If the
 // session ended (it's gone from the snapshot, not just filtered or hidden),
-// the cursor takes the row now at its old index, and the ended session is
-// remembered in case it comes back (a session file briefly unreadable).
+// the cursor takes the session row now at its old index, and the ended
+// session is remembered in case it comes back (a session file briefly
+// unreadable).
 func (m *Model) restoreSelection(prevCursor int) {
-	rowOf := func(key string) int {
+	rowOf := func(match func(state.Session) bool) int {
 		for i, r := range m.rows {
-			if key != "" && r.header == "" && r.session.Key == key {
+			if r.isSession() && match(r.session) {
 				return i
 			}
 		}
 		return -1
 	}
+	byKey := func(k string) func(state.Session) bool {
+		return func(s state.Session) bool { return k != "" && s.Key == k }
+	}
+	anyKey := func(s state.Session) bool {
+		for _, k := range m.selectedKeys {
+			if s.HasKey(k) {
+				return true
+			}
+		}
+		return false
+	}
 	m.cursor = -1
-	if i := rowOf(m.lostKey); i >= 0 {
-		m.cursor, m.selectedKey, m.lostKey = i, m.lostKey, ""
-	} else if i := rowOf(m.selectedKey); i >= 0 {
-		m.cursor = i
-	} else if m.selectedKey != "" && !m.inSnapshot(m.selectedKey) && prevCursor >= 0 {
+	found := false
+	if i := rowOf(byKey(m.lostKey)); i >= 0 {
+		m.cursor, m.selectedKey, m.lostKey, m.selectedAgent = i, m.lostKey, "", ""
+	} else if i := rowOf(byKey(m.selectedKey)); i >= 0 {
+		m.cursor, found = i, true
+	} else if i := rowOf(anyKey); i >= 0 {
+		m.cursor, found = i, true
+	} else if m.selectedKey != "" && !m.inSnapshot(m.selectedKeys) && prevCursor >= 0 {
 		if m.lostKey == "" {
 			m.lostKey = m.selectedKey
 		}
@@ -664,13 +755,24 @@ func (m *Model) restoreSelection(prevCursor int) {
 		m.cursor = 0
 		return
 	}
-	m.selectedKey = m.rows[m.cursor].session.Key
+	if found && m.selectedAgent != "" {
+		key := m.rows[m.cursor].session.Key
+		for j := m.cursor + 1; j < len(m.rows) && m.rows[j].agent != nil && m.rows[j].session.Key == key; j++ {
+			if m.rows[j].agent.ID == m.selectedAgent {
+				m.cursor = j
+				break
+			}
+		}
+	}
+	m.selectRow(m.cursor)
 }
 
-func (m Model) inSnapshot(key string) bool {
+func (m Model) inSnapshot(keys []string) bool {
 	for _, s := range m.snap.Sessions {
-		if s.Key == key {
-			return true
+		for _, k := range keys {
+			if s.HasKey(k) {
+				return true
+			}
 		}
 	}
 	return false
@@ -684,12 +786,12 @@ func (m Model) sessionRowNear(i int) int {
 	}
 	i = clamp(i, 0, len(m.rows)-1)
 	for j := i; j < len(m.rows); j++ {
-		if m.rows[j].header == "" {
+		if m.rows[j].isSession() {
 			return j
 		}
 	}
 	for j := i - 1; j >= 0; j-- {
-		if m.rows[j].header == "" {
+		if m.rows[j].isSession() {
 			return j
 		}
 	}
@@ -939,9 +1041,13 @@ func (m *Model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			// Compare sessions: a re-sort between the clicks must not
 			// turn two clicks on different sessions into a jump.
 			k := m.rows[idx].session.Key
+			if a := m.rows[idx].agent; a != nil {
+				k += "/" + a.ID
+			}
 			double = recent && k == m.lastClickKey
 			m.lastClick, m.lastClickKey = now, k
-			m.cursor, m.selectedKey, m.lostKey = idx, k, ""
+			m.lostKey = ""
+			m.selectRow(idx)
 			m.clampScroll()
 		}
 		if double {

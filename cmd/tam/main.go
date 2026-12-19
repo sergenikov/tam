@@ -198,6 +198,7 @@ func setup(g *globals, withSummarizer bool) (*app, error) {
 		TmuxInterval:    cfg.Tmux.PollInterval.Duration,
 		TmuxEnabled:     tmux.Supported(),
 		ProcessScan:     cfg.ProcessScan,
+		Commands:        cfg.Commands,
 		Logger:          a.logger,
 	})
 	return a, nil
@@ -350,20 +351,61 @@ func runList(g *globals, args []string) int {
 		fmt.Println("no live Claude sessions")
 		return 0
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "#\tSTATUS\tTITLE\tPROJECT\tBRANCH\tTMUX\tACTIVE\tPID\tID")
-	now := time.Now()
-	for i, s := range snap.Sessions {
-		title := s.Title
-		if s.IsBg() {
-			title = "[bg] " + title
+	printList(os.Stdout, snap.Sessions, time.Now())
+	return 0
+}
+
+// printList prints the sessions table. A CMD column appears only when some
+// session is running a command; subagents follow their session as
+// unnumbered └ lines, so row n is still session n.
+func printList(w io.Writer, ss []state.Session, now time.Time) {
+	withCmd := false
+	for _, s := range ss {
+		if len(s.Commands) > 0 {
+			withCmd = true
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", i+1, s.Status, textutil.Truncate(title, 48),
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	cols := []string{"#", "STATUS", "TITLE", "CMD", "PROJECT", "BRANCH", "TMUX", "ACTIVE", "PID", "ID"}
+	row := func(cells ...string) {
+		if !withCmd {
+			cells = append(cells[:3:3], cells[4:]...)
+		}
+		fmt.Fprintln(tw, strings.Join(cells, "\t"))
+	}
+	row(cols...)
+	for i, s := range ss {
+		title := s.Title
+		switch {
+		case s.IsBg():
+			title = "[bg] " + title
+		case s.Parked:
+			title = "[parked] " + title
+		}
+		row(strconv.Itoa(i+1), s.Status.String(), textutil.Truncate(title, 48), textutil.Truncate(commandBadge(s), 20),
 			textutil.Truncate(s.Project, 20), textutil.Truncate(orDash(s.Branch), 24), s.Tmux.String(),
-			ui.Ago(now, s.LastActivity), s.PID, shortID(s.ID))
+			ui.Ago(now, s.LastActivity), strconv.Itoa(s.PID), shortID(s.ID))
+		for _, a := range s.Subagents {
+			indent := "  └ "
+			if a.Depth > 1 {
+				indent = "    └ "
+			}
+			row("", "", textutil.Truncate(indent+a.Type+": "+a.Description, 48), "", "", "", "", ui.Ago(now, a.LastActivity), "", a.State)
+		}
 	}
 	tw.Flush()
-	return 0
+}
+
+// commandBadge is the list's command text: "$ go test", "+N" for more.
+func commandBadge(s state.Session) string {
+	if len(s.Commands) == 0 {
+		return ""
+	}
+	b := "$ " + s.Commands[0].Label
+	if n := len(s.Commands) - 1; n > 0 {
+		b += fmt.Sprintf(" +%d", n)
+	}
+	return b
 }
 
 func runJump(g *globals, args []string) int {
@@ -501,7 +543,9 @@ func tmuxPath(binary string) string {
 	return binary
 }
 
-// resolve finds a session by 1-based list index or session-id prefix.
+// resolve finds a session by 1-based list index, or by a prefix of either
+// half's session id or of its job id. A row matching several ways counts
+// once.
 func resolve(ss []state.Session, arg string) (state.Session, error) {
 	if n, err := strconv.Atoi(arg); err == nil && len(arg) < 6 {
 		if n < 1 || n > len(ss) {
@@ -511,8 +555,15 @@ func resolve(ss []state.Session, arg string) (state.Session, error) {
 	}
 	var hits []state.Session
 	for _, s := range ss {
-		if strings.HasPrefix(s.ID, arg) {
-			hits = append(hits, s)
+		ids := []string{s.ID, s.JobID, s.ParkedJobID}
+		if s.Bg != nil {
+			ids = append(ids, s.Bg.ID, s.Bg.JobID)
+		}
+		for _, id := range ids {
+			if id != "" && strings.HasPrefix(id, arg) {
+				hits = append(hits, s)
+				break
+			}
 		}
 	}
 	switch len(hits) {

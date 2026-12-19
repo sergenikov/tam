@@ -100,3 +100,10 @@ func HostDomain() (ids []string, pidNS string) { return nil, "" }
 
 // startTicks is Linux-only.
 func startTicks(pid int) (string, error) { return "", ErrUnsupported }
+
+// CommandsSupported is false on Windows: another process's command line
+// isn't read, so Claude Code's Bash wrapper can't be recognised.
+func CommandsSupported() bool { return false }
+
+// Table isn't implemented on Windows (commands aren't supported).
+func Table() ([]Proc, error) { return nil, ErrUnsupported }

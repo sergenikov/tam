@@ -38,6 +38,13 @@ type SessionFile struct {
 	UpdatedAt       time.Time
 	StatusUpdatedAt time.Time
 	Version         string
+	// JobID is a bg session's job id ("jobId"); ParkedJobID is the job an
+	// interactive session was moved to ("parkedJobId"). Both are 8 lowercase
+	// hex digits; any other value is treated as absent.
+	JobID       string
+	ParkedJobID string
+	// Spare marks a pre-started idle bg process ("spare": true).
+	Spare bool
 }
 
 // ErrNotSession is returned for JSON that isn't a usable session file.
@@ -67,6 +74,9 @@ func ParseSessionFile(data []byte) (SessionFile, error) {
 		UpdatedAt:       msTime(num(m["updatedAt"])),
 		StatusUpdatedAt: msTime(num(m["statusUpdatedAt"])),
 		Version:         str(m["version"]),
+		JobID:           jobID(str(m["jobId"])),
+		ParkedJobID:     jobID(str(m["parkedJobId"])),
+		Spare:           boolean(m["spare"]),
 	}
 	if sf.PID <= 0 {
 		return sf, ErrNotSession
@@ -183,6 +193,34 @@ func DomainMatches(pidDomain string, hostIDs []string, ns string) bool {
 		return false
 	}
 	return true
+}
+
+// jobID accepts Claude Code's 8-hex-digit job ids only: they're compared for
+// pairing and printed in a copyable `claude attach` hint.
+func jobID(s string) string {
+	if !IsJobID(s) {
+		return ""
+	}
+	return s
+}
+
+// IsJobID reports whether s is 8 lowercase hex digits.
+func IsJobID(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func boolean(raw json.RawMessage) bool {
+	var b bool
+	return len(raw) > 0 && json.Unmarshal(raw, &b) == nil && b
 }
 
 func str(raw json.RawMessage) string {

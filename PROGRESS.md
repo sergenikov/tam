@@ -1,6 +1,6 @@
 # tam — progress, design decisions, known issues
 
-Status as of 2026-12-18. Published at https://github.com/sergenikov/tam (module `github.com/sergenikov/tam`). Viewer mode is implemented and verified on isolated tmux servers; desktop testing is pending.
+Status as of 2026-12-19. Published at https://github.com/sergenikov/tam (module `github.com/sergenikov/tam`). Viewer mode is implemented and verified on isolated tmux servers; desktop testing is pending.
 
 ## Restoring the Claude Code session that built this
 Session id `5c5a08f6-d2e0-4e6d-97d2-b2bcef60bc9b`, started in this directory. The tmux server doesn't survive a reboot, so start a new tmux session first if you want tam's jump to work on it:
@@ -25,6 +25,7 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 6. Opus folded the review into `SPEC-viewer.md` (disposition at its end) and implemented it. `Enter` is the trigger; follow mode (viewer follows the cursor) exists but is off by default, as the user was told.
 7. User requests about the list: wrap summaries for small windows, stop rows moving, mark sessions you can switch into. `SPEC-list-layout.md` written, reviewed (`SPEC-list-layout-review.md`: 1 blocker, 8 should-fix), user decisions taken (waiting sessions stay in place; marker = "Enter will switch to it"; `tam list`/`jump` use the list order; 3 summary lines), then implemented. The spec's §12 lists what changed from the draft.
 8. Follow-up from using it (`SPEC-list-layout.md` §13): switchable sessions sort first; rows are folder, branch, short description with a blank line between them, and the summary moved to the detail pane only; follow mode removed so only `Enter` (or `i`, double-click) switches.
+9. User requests: show agents hierarchically and show what each session is running. Opus wrote `SPEC-agents.md`, Fable reviewed it (`SPEC-agents-review.md`: 1 blocker, 10 should-fix), the user decided the open questions (subagents always shown as child rows, finished ones linger a minute; command labels only by default, arguments opt-in via `commands = "args"`; helper processes counted, not shown; spares hidden with no key; no commands on Windows), and Opus implemented it with the review's fixes. `SPEC-agents.md` §12–13 record the decisions and the review disposition.
 
 ## Key design decisions
 - **Discovery:** `~/.claude/sessions/<pid>.json` (written by Claude Code per process). Live iff the process exists and `procStart` equals field 22 of `/proc/<pid>/stat` (raw clock ticks, never converted to wall-clock). Otherwise start time must fall within [startedAt − 60 s, startedAt + 2 s]. Dead files are skipped, never deleted.
@@ -54,6 +55,10 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
   - Every session row is one line (glyph, marker, folder, branch, title, location, age) plus a blank line; the summary is only in the detail pane. Columns drop (location, branch, folder) below 75/62/45 columns.
   - `💻` (or `>_`; `TAM_GLYPHS`) marks sessions `Enter` would switch to, computed with the same `tmux.Decide` logic Enter uses.
   - The store keeps a known session when its file briefly fails to parse.
+- **Agents** (`SPEC-agents.md`):
+  - A parked conversation (interactive `parkedJobId` = bg `jobId`, same root) is one row: identity, place and pane from the interactive half, status, transcript and summary from the bg half. Pairing is a pure `state.Fold` with stateless 5 s graces, so parking moves no row whichever file is written first. Spares are hidden; bg sessions are never located in a pane.
+  - Subagents come from `subagents/agent-<id>.meta.json` (watched with fsnotify) and are always shown as child rows; running/quiet/done from `finished` and mtimes; done ones stay a minute.
+  - Commands: every 2 s, one process-table read; each Bash-tool wrapper child of a session is one command, labelled by its first real process; subshell forks skipped; detached processes followed by session id. Labels only unless `commands = "args"` (redacted). argv is never logged.
 - **Go version:** dependencies need Go 1.26 (`go.mod` says `go 1.26.0`). The installed 1.22 fetches it automatically through `GOTOOLCHAIN=auto`.
 
 ## Package layout
@@ -106,6 +111,12 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 - TUI rendered at 120, 60 and 40 columns (and 60×12 with `TAM_GLYPHS=text`) on an isolated `-L tamcheck` server with `--no-summarize`: columns drop as specified, summaries wrap and cut with `…`, `💻` on the three sessions in tmux. Enter wasn't pressed (the viewer candidates there were real clients on the default server).
 - The width sweep found a pre-existing panic (detail pane at the bottom of a terminal under ~5 rows); fixed.
 
+## Agents: verified results (2026-12-19)
+- `make build test lint`: clean; `go vet` for darwin and windows clean; freebsd builds. New tests in `internal/claudefs/subagents_test.go`, `internal/proc/commands_test.go`, `commands_linux_test.go` (real wrapper processes of both forms with a pipeline and a subshell), `internal/state/fold_test.go`, `store_agents_test.go`, `internal/ui/agents_test.go`, and in `cmd/tam` and `internal/config`.
+- `bin/tam list` on this machine: 2 rows for the 2 parked conversations (was 6 with spares and bg halves), each with the bg half's live status and the interactive half's pane (`2:1.0`, `2:2.0`), no spares, this conversation's running Bash command (`$ tam list`) and its running subagent as a `└` line; `--json` has `bg`, `commands`, `subagents`.
+- TUI on a throwaway `-L tamagents` server at 120 and 60 columns: child row, `$ sleep` / `$ go test` badges (the latter from `( go test … & )`, i.e. a detached command), agent and session detail with `bg job`; nothing was pressed that switches a client.
+- Process-table scan: 0.35 ms for 73 processes. Idle TUI: 0.40% of one core over 30 s (5 Claude processes, rows filtered so no spinner).
+
 ## Deviations from spec (details in README)
 - **pidDomain:** contains `/etc/machine-id`, not the boot id. Both are accepted and the pid namespace is compared.
 - **Real prompts:** user entries flagged `isCompactSummary` / `isVisibleInTranscriptOnly` don't count as real prompts. Self-closing injected tags are stripped.
@@ -119,6 +130,7 @@ A terminal UI (Go, Bubble Tea) that lists every live Claude Code session of the 
 - **Viewer mode** (against `SPEC-viewer.md`): the shared-session message reads "attach it to a different session (tam itself belongs in its own: …)" because the first wording was wrong when tam already runs in its own session; `n` in the picker also clears a pin so the launched terminal is used; `Enter` while a handover is being verified doesn't launch (spec didn't cover it).
 
 ## Known issues / untested
+- **Agents manual tests 3–12** (`SPEC-agents.md` §10.2) are open, notably: parking and closing a pane live (rows and cursor), `claude stop` on a parked job (what `[parked]` should show), `commands = "args"` with fake secrets, the Bash sandbox, an MCP server, macOS, and idle CPU with 12 sessions.
 - **Viewer mode on the real desktop is untested**: verified only on isolated servers with clients hosted in tmux panes. Manual test plan: `SPEC-viewer.md` §11.3.
 - **`wt.exe` launch example is untested** (running it would open a window on the desktop). Passing `$0:@2.%4` through `wt.exe`/`wsl.exe` is the main unknown.
 - **The `run-shell` binding with `--self '#{client_name}'`** is documented but untested.

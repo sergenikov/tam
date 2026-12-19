@@ -82,3 +82,28 @@ launch = ["kitty", "{tmux}", "-S", "{socket}", "attach-session", "-t", "{target}
 		}
 	}
 }
+
+func TestCommandsConfig(t *testing.T) {
+	if Default().Commands != "labels" {
+		t.Fatal(Default().Commands)
+	}
+	dir := t.TempDir()
+	for _, c := range []struct {
+		data, want string
+		err        bool
+	}{
+		{``, "labels", false},
+		{`commands = "args"`, "args", false},
+		{`commands = "off"`, "off", false},
+		{`commands = "redacted"`, "", true},
+	} {
+		p := filepath.Join(dir, "c.toml")
+		if err := os.WriteFile(p, []byte(c.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, true)
+		if (err != nil) != c.err || (err == nil && cfg.Commands != c.want) {
+			t.Errorf("%q: %q %v", c.data, cfg.Commands, err)
+		}
+	}
+}

@@ -30,12 +30,16 @@ func (d Duration) MarshalText() ([]byte, error) { return []byte(d.String()), nil
 
 // Config is the full configuration file.
 type Config struct {
-	ClaudeDirs  []string   `toml:"claude_dirs"`
-	ShowBg      bool       `toml:"show_bg"`
-	ProcessScan bool       `toml:"process_scan"`
-	Summarizer  Summarizer `toml:"summarizer"`
-	Tmux        Tmux       `toml:"tmux"`
-	Viewer      Viewer     `toml:"viewer"`
+	ClaudeDirs  []string `toml:"claude_dirs"`
+	ShowBg      bool     `toml:"show_bg"`
+	ProcessScan bool     `toml:"process_scan"`
+	// Commands: what the list shows of each session's running commands:
+	// labels (program and subcommand), args (also redacted arguments in the
+	// detail pane and tam list --json) or off.
+	Commands   string     `toml:"commands"`
+	Summarizer Summarizer `toml:"summarizer"`
+	Tmux       Tmux       `toml:"tmux"`
+	Viewer     Viewer     `toml:"viewer"`
 }
 
 // Summarizer settings.
@@ -68,7 +72,8 @@ type Viewer struct {
 // Default returns the default configuration.
 func Default() Config {
 	return Config{
-		ShowBg: true,
+		ShowBg:   true,
+		Commands: "labels",
 		Summarizer: Summarizer{
 			Enabled:        true,
 			ClaudeBinary:   "claude",
@@ -155,6 +160,13 @@ func (c *Config) Validate() error {
 	}
 	if c.Tmux.PollInterval.Duration <= 0 {
 		c.Tmux.PollInterval = d.Tmux.PollInterval
+	}
+	switch c.Commands {
+	case "labels", "args", "off":
+	case "":
+		c.Commands = d.Commands
+	default:
+		return fmt.Errorf("commands: unknown value %q (labels | args | off)", c.Commands)
 	}
 	switch c.Viewer.Mode {
 	case "auto", "off":

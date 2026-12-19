@@ -119,6 +119,138 @@ func List() ([]int, error) {
 	return pids, nil
 }
 
+// CommandsSupported reports whether Table and Cmdline work, which finding
+// a session's running commands needs.
+func CommandsSupported() bool { return true }
+
+// clockTicks is USER_HZ, the unit of /proc/<pid>/stat's start time. It is
+// 100 on every mainstream Linux architecture (the kernel reports USER_HZ to
+// userspace regardless of its internal HZ).
+const clockTicks = 100
+
+// Table reads every process's /proc/<pid>/stat once. Processes that exit
+// mid-scan are skipped.
+func Table() ([]Proc, error) {
+	d, err := os.Open("/proc")
+	if err != nil {
+		return nil, err
+	}
+	names, err := d.Readdirnames(-1)
+	d.Close()
+	if err != nil {
+		return nil, err
+	}
+	uptime := readUptime()
+	buf := make([]byte, 2048)
+	out := make([]Proc, 0, len(names))
+	for _, n := range names {
+		if n == "" || n[0] < '0' || n[0] > '9' {
+			continue
+		}
+		data, ok := readSmall("/proc/"+n+"/stat", buf)
+		if !ok {
+			continue
+		}
+		p, ok := parseStatProc(data)
+		if !ok {
+			continue
+		}
+		if uptime > 0 {
+			if e := uptime - time.Duration(p.Start)*time.Second/clockTicks; e >= 0 {
+				p.Elapsed = e
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// readSmall reads a small file into buf without allocating.
+func readSmall(path string, buf []byte) ([]byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	n, err := f.Read(buf)
+	if err != nil || n == 0 {
+		return nil, false
+	}
+	return buf[:n], true
+}
+
+// readUptime is /proc/uptime's first field (time since boot).
+func readUptime() time.Duration {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	f, _, _ := strings.Cut(string(b), " ")
+	secs, err := strconv.ParseFloat(strings.TrimSpace(f), 64)
+	if err != nil {
+		return 0
+	}
+	return time.Duration(secs * float64(time.Second))
+}
+
+// parseStatProc extracts pid, state, ppid, session and start ticks from
+// /proc/<pid>/stat without allocating per field.
+func parseStatProc(data []byte) (Proc, bool) {
+	open := bytes.IndexByte(data, '(')
+	end := bytes.LastIndexByte(data, ')')
+	if open <= 0 || end < open {
+		return Proc{}, false
+	}
+	pid, ok := atoi(bytes.TrimSpace(data[:open]))
+	if !ok {
+		return Proc{}, false
+	}
+	p := Proc{PID: pid}
+	rest := data[end+1:]
+	field := 2 // the comm field just ended
+	for len(rest) > 0 && field < 22 {
+		for len(rest) > 0 && rest[0] == ' ' {
+			rest = rest[1:]
+		}
+		i := bytes.IndexByte(rest, ' ')
+		if i < 0 {
+			i = len(rest)
+		}
+		tok := rest[:i]
+		rest = rest[i:]
+		field++
+		switch field {
+		case 3:
+			p.Zombie = len(tok) > 0 && (tok[0] == 'Z' || tok[0] == 'X')
+		case 4:
+			p.PPID, _ = atoi(tok)
+		case 6:
+			p.Session, _ = atoi(tok)
+		case 22:
+			v, ok := atoi(bytes.TrimSpace(tok))
+			if !ok {
+				return Proc{}, false
+			}
+			p.Start = uint64(v)
+		}
+	}
+	return p, field == 22
+}
+
+func atoi(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
 // TTYDevice returns the device number of a tty path such as /dev/pts/3.
 func TTYDevice(path string) (uint64, error) {
 	var st unix.Stat_t

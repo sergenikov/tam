@@ -136,6 +136,109 @@ type Session struct {
 	FirstPrompt string   `json:"-"`
 	LastPrompt  string   `json:"last_prompt,omitempty"`
 	ToolCalls   []string `json:"recent_tool_calls,omitempty"` // last 5, newest last
+
+	// JobID is a bg session's own job id. ParkedJobID is the job an
+	// interactive session was moved to; when that job is live it's folded
+	// into this row as Bg.
+	JobID       string `json:"job_id,omitempty"`
+	ParkedJobID string `json:"parked_job_id,omitempty"`
+	// Parked: ParkedJobID is set but that job isn't running. Status is then
+	// shown as idle (the file's status froze at parking; StatusRaw keeps it).
+	Parked bool    `json:"parked,omitempty"`
+	Bg     *Member `json:"bg,omitempty"`
+	// SummaryKey is the half whose transcript is summarized: Bg.Key for a
+	// folded row, else Key.
+	SummaryKey string `json:"-"`
+
+	// Commands the session's Bash tool is running (labels; Args only with
+	// commands = "args"), ordered by start.
+	Commands []Command `json:"commands,omitempty"`
+	// HelperProcs counts Claude's other child processes (MCP servers,
+	// language servers): never shown as commands.
+	HelperProcs int `json:"helper_processes,omitempty"`
+	// Subagents: running, quiet, and finished within AgentLinger.
+	Subagents         []Subagent `json:"subagents,omitempty"`
+	SubagentsFinished int        `json:"subagents_finished,omitempty"`
+
+	Spare     bool      `json:"-"`
+	UpdatedAt time.Time `json:"-"`
+
+	hasSummary  bool
+	finishedIDs []string
+}
+
+// Member is the bg half of a parked conversation, folded into the row of
+// the interactive session that parked it. The row's id is the interactive
+// half's; its status, transcript and summary are this half's.
+type Member struct {
+	Key            string    `json:"key"`
+	ID             string    `json:"id"`
+	JobID          string    `json:"job_id"`
+	PID            int       `json:"pid"`
+	StartedAt      time.Time `json:"started_at"`
+	TranscriptPath string    `json:"transcript_path,omitempty"`
+}
+
+// Command is what one Bash-tool call is running.
+type Command struct {
+	// PID is the labelled process (the wrapper's for a builtin-only "shell").
+	PID   int    `json:"pid"`
+	Label string `json:"label"` // program and up to two word-like arguments
+	// Args are the redacted arguments, only with commands = "args".
+	Args      string `json:"args,omitempty"`
+	ElapsedS  int64  `json:"elapsed_s"`
+	Processes int    `json:"processes"` // processes it's made of (pipeline stages, children)
+	// Detached: the Bash call returned and this kept running (`cmd &`).
+	Detached bool `json:"detached,omitempty"`
+	// StartedAt is the scan time minus the elapsed time, for display only.
+	StartedAt time.Time `json:"-"`
+	order     uint64
+}
+
+// Subagent states.
+const (
+	AgentRunning = "running"
+	AgentQuiet   = "quiet" // running, but its transcript hasn't been written for AgentQuietAfter
+	AgentDone    = "done"  // finished within AgentLinger
+)
+
+// Subagent is one Agent-tool subagent of a session.
+type Subagent struct {
+	ID           string    `json:"id"`
+	ParentID     string    `json:"parent_id,omitempty"`
+	Type         string    `json:"type"`
+	Description  string    `json:"description"`
+	Model        string    `json:"model,omitempty"`
+	Depth        int       `json:"depth"`
+	Background   bool      `json:"background"`
+	State        string    `json:"state"`
+	StartedAt    time.Time `json:"started_at"`
+	LastActivity time.Time `json:"last_activity"`
+}
+
+// Keys are the store keys of the sessions this row stands for: Key, plus
+// Bg.Key when a bg half is folded in.
+func (s Session) Keys() []string {
+	if s.Bg != nil {
+		return []string{s.Key, s.Bg.Key}
+	}
+	return []string{s.Key}
+}
+
+// HasKey reports whether k is one of Keys.
+func (s Session) HasKey(k string) bool {
+	return k != "" && (s.Key == k || (s.Bg != nil && s.Bg.Key == k))
+}
+
+// RunningAgents counts subagents that haven't finished.
+func (s Session) RunningAgents() int {
+	n := 0
+	for _, a := range s.Subagents {
+		if a.State != AgentDone {
+			n++
+		}
+	}
+	return n
 }
 
 // IsBg reports a background session.
@@ -156,9 +259,11 @@ type Snapshot struct {
 	At            time.Time
 }
 
-// StartedBefore orders sessions by process start time, oldest first; a zero
-// start time sorts after every non-zero one; ties by key. A start time never
-// changes, so this order only moves when a session ends.
+// StartedBefore orders sessions by start time, oldest first; a zero start
+// time sorts after every non-zero one; ties by key. A start time changes
+// only when Claude Code claims a pre-started spare bg process (it rewrites
+// the file's startedAt), so this order otherwise moves only when a session
+// ends.
 func StartedBefore(a, b Session) bool {
 	if a.StartedAt.IsZero() != b.StartedAt.IsZero() {
 		return b.StartedAt.IsZero()

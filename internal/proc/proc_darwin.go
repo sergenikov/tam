@@ -127,6 +127,38 @@ func List() ([]int, error) {
 	return pids, nil
 }
 
+// CommandsSupported reports whether Table and Cmdline work, which finding
+// a session's running commands needs.
+func CommandsSupported() bool { return true }
+
+// Table reads the process table with one kern.proc.all sysctl. Session is
+// the process group (wrappers lead their own group). Start is the start
+// time in microseconds since the epoch.
+func Table() ([]Proc, error) {
+	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	out := make([]Proc, 0, len(kps))
+	for _, kp := range kps {
+		tv := kp.Proc.P_starttime
+		st := time.Unix(int64(tv.Sec), int64(tv.Usec)*1000)
+		p := Proc{
+			PID:     int(kp.Proc.P_pid),
+			PPID:    int(kp.Eproc.Ppid),
+			Session: int(kp.Eproc.Pgid),
+			Start:   uint64(tv.Sec)*1e6 + uint64(tv.Usec),
+			Zombie:  kp.Proc.P_stat == 5, // SZOMB
+		}
+		if e := now.Sub(st); e > 0 {
+			p.Elapsed = e
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // TTYDevice returns the device number of a tty path.
 func TTYDevice(path string) (uint64, error) {
 	var st unix.Stat_t
